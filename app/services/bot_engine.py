@@ -1,0 +1,525 @@
+"""
+Discord Self-Bot Engine — Multi-Account Ticket Auto-Claimer
+Uses pure-Python DiscordLiteClient (aiohttp) for clean Android APK builds.
+"""
+
+import asyncio
+import logging
+import re
+import threading
+from datetime import datetime
+from typing import Callable, Optional
+
+from app.services import notifier
+from app.services.discord_lite import DiscordLiteClient, LoginError, iter_buttons
+from app.utils import config_manager as cfg
+
+log = logging.getLogger("bot-engine")
+log.setLevel(logging.INFO)
+if not log.handlers:
+    _handler = logging.StreamHandler()
+    _handler.setFormatter(logging.Formatter("%(asctime)s | %(levelname)-7s | %(message)s", "%H:%M:%S"))
+    log.addHandler(_handler)
+log.propagate = False
+
+_EMOJI_RE = re.compile(
+    "["
+    "\U0001F600-\U0001F64F"
+    "\U0001F300-\U0001F5FF"
+    "\U0001F680-\U0001F6FF"
+    "\U0001F1E0-\U0001F1FF"
+    "\U00002702-\U000027B0"
+    "\U000024C2-\U0001F251"
+    "\U0001f926-\U0001f937"
+    "\U00010000-\U0010ffff"
+    "\u2640-\u2642"
+    "\u2600-\u2B55"
+    "\u200d\u23cf\u23e9\u231a\ufe0f\u3030"
+    "]+",
+    flags=re.UNICODE,
+)
+
+
+def strip_emoji(text: str) -> str:
+    return _EMOJI_RE.sub("", text).strip()
+
+
+# ── Shared Observable State ──────────────────────────────────────────────────
+
+class GlobalState:
+    """Shared claim feed and event listeners across all accounts."""
+
+    def __init__(self):
+        self.claimed_tickets: list[dict] = []
+        self.total_claimed = 0
+        self._listeners: list[Callable] = []
+        self._lock = threading.Lock()
+
+    def add_listener(self, fn: Callable):
+        if fn not in self._listeners:
+            self._listeners.append(fn)
+
+    def notify(self, event: str, data: dict = None):
+        for fn in list(self._listeners):
+            try:
+                fn(event, data or {})
+            except Exception:
+                pass
+
+    def add_claim(self, account_id: str, account_name: str, channel_name: str, guild_name: str, user_name: str = ""):
+        with self._lock:
+            entry = {
+                "account_id": account_id,
+                "account_name": account_name,
+                "channel": channel_name,
+                "guild": guild_name,
+                "user": user_name,
+                "time": datetime.now().strftime("%H:%M:%S"),
+                "date": datetime.now().strftime("%Y-%m-%d"),
+            }
+            self.claimed_tickets.insert(0, entry)
+            if len(self.claimed_tickets) > 100:
+                self.claimed_tickets = self.claimed_tickets[:100]
+            self.total_claimed += 1
+        self.notify("ticket_claimed", entry)
+
+    def get_claims(self) -> list[dict]:
+        with self._lock:
+            return list(self.claimed_tickets)
+
+
+state = GlobalState()
+
+
+# ── Filter Helpers ───────────────────────────────────────────────────────────
+
+_PERM_VIEW_CHANNEL = 1 << 10
+_PERM_SEND_MESSAGES = 1 << 11
+
+
+def _get_ticket_opener_id(channel: dict) -> Optional[str]:
+    """Identify the ticket opener user ID from channel permission overwrites."""
+    for ow in channel.get("permission_overwrites", []):
+        if ow.get("type") == 1:  # Member overwrite
+            try:
+                allow = int(ow.get("allow", "0"))
+            except (ValueError, TypeError):
+                allow = 0
+            if allow & (_PERM_VIEW_CHANNEL | _PERM_SEND_MESSAGES):
+                return str(ow.get("id"))
+    return None
+
+
+def _matches_prefix(channel_name: str, prefixes: list) -> bool:
+    if not prefixes:
+        return True
+    name = channel_name.lower()
+    return any(name.startswith(p.lower()) for p in prefixes)
+
+
+def _matches_tracked_user(opener_id: str, tracked_users: list) -> bool:
+    if not tracked_users:
+        return True
+    for u in tracked_users:
+        uid = u["id"] if isinstance(u, dict) else u
+        if str(opener_id) == str(uid):
+            return True
+    return False
+
+
+def _matches_tracked_role(opener_roles: list[str], tracked_roles: list) -> bool:
+    if not tracked_roles:
+        return True
+    role_set = {str(r) for r in opener_roles}
+    for r in tracked_roles:
+        rid = r["id"] if isinstance(r, dict) else r
+        if str(rid) in role_set:
+            return True
+    return False
+
+
+def _is_claim_button(button: dict) -> bool:
+    if button.get("disabled", False):
+        return False
+    label = button.get("label") or ""
+    if not label:
+        return False
+    cleaned = strip_emoji(label).lower()
+    if not cleaned:
+        return False
+    return any(kw in cleaned for kw in cfg.get_claim_keywords())
+
+
+# ── Per-Account Bot Runner ───────────────────────────────────────────────────
+
+class AccountRunner:
+    """Independent Discord client runner for one token/account."""
+
+    def __init__(self, account_id: str):
+        self.account_id = account_id
+        acc = cfg.get_account(account_id)
+        self.username: str = acc.get("username", "")
+        self.user_id: str = acc.get("user_id", "")
+        self.is_running: bool = False
+        self.is_connected: bool = False
+        self.guilds: list[dict] = []
+        self.last_error: str = ""
+
+        self._client: Optional[DiscordLiteClient] = None
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._thread: Optional[threading.Thread] = None
+        self._op_lock = threading.Lock()
+        self._claimed_channel_ids: set[str] = set()
+        self._in_flight_channels: set[str] = set()
+
+    def display_name(self) -> str:
+        if self.username:
+            return f"@{self.username}"
+        acc = cfg.get_account(self.account_id)
+        if acc.get("username"):
+            return f"@{acc['username']}"
+        if self.user_id or acc.get("user_id"):
+            uid = self.user_id or acc.get("user_id")
+            return f"ID {uid}"
+        return f"Account {self.account_id[:6]}"
+
+    def sync_state(self):
+        if not self._client:
+            return
+        if self._client.user:
+            uname = str(self._client.user.get("username", ""))
+            uid = str(self._client.user.get("id", ""))
+            if uname and (uname != self.username or uid != self.user_id):
+                self.username = uname
+                self.user_id = uid
+                cfg.update_account_profile(self.account_id, uname, uid)
+
+        guilds = list(self._client.guilds.values())
+        if guilds:
+            self.guilds = [{"id": g["id"], "name": g["name"]} for g in guilds]
+            for g in guilds:
+                cfg.ensure_server(self.account_id, g["id"], g["name"])
+
+    async def _try_claim(self, channel: dict, guild_id_str: str, target_message: Optional[dict] = None) -> bool:
+        channel_id = str(channel.get("id", ""))
+        channel_name = channel.get("name", channel_id)
+        if not channel_id:
+            return False
+        if channel_id in self._claimed_channel_ids or channel_id in self._in_flight_channels:
+            return False
+
+        server_cfg = cfg.get_server(self.account_id, guild_id_str)
+        if not server_cfg or not server_cfg.get("enabled", False):
+            return False
+
+        if not _matches_prefix(channel_name, server_cfg.get("prefixes", [])):
+            log.info(f"[{self.display_name()}] Skipped (prefix): #{channel_name}")
+            return False
+
+        opener_id = _get_ticket_opener_id(channel)
+        tracked_users = server_cfg.get("tracked_users", [])
+        tracked_roles = server_cfg.get("tracked_roles", [])
+
+        if opener_id:
+            if not _matches_tracked_user(opener_id, tracked_users):
+                log.info(f"[{self.display_name()}] Skipped (user): #{channel_name} by {opener_id}")
+                return False
+            if tracked_roles and self._client:
+                opener_roles = await self._client.get_member_roles(guild_id_str, opener_id)
+                if not _matches_tracked_role(opener_roles, tracked_roles):
+                    log.info(f"[{self.display_name()}] Skipped (role): #{channel_name} by {opener_id}")
+                    return False
+
+        self._in_flight_channels.add(channel_id)
+        try:
+            if target_message is not None:
+                messages = [target_message]
+            else:
+                try:
+                    messages = await self._client.get_channel_messages(channel_id, limit=15)
+                except PermissionError:
+                    log.warning(f"[{self.display_name()}] No permission to read #{channel_name}")
+                    return False
+                except Exception as e:
+                    log.error(f"[{self.display_name()}] Error reading #{channel_name}: {e}")
+                    return False
+
+            guild_name = (self._client.guilds.get(guild_id_str) or {}).get("name", guild_id_str)
+            for message in messages:
+                for btn in iter_buttons(message.get("components", [])):
+                    if _is_claim_button(btn):
+                        self._claimed_channel_ids.add(channel_id)
+                        try:
+                            await self._client.click_button(message, btn, guild_id_str)
+                            opener_label = opener_id or "Unknown"
+                            if opener_id:
+                                info = await self._client.get_user_info(opener_id)
+                                if info and info.get("username"):
+                                    opener_label = info["username"]
+
+                            acct_label = self.username or self.display_name()
+                            log.info(
+                                f"[{self.display_name()}] CLAIMED #{channel_name} "
+                                f"in {guild_name} (by {opener_label})"
+                            )
+                            state.add_claim(
+                                account_id=self.account_id,
+                                account_name=acct_label,
+                                channel_name=channel_name,
+                                guild_name=guild_name,
+                                user_name=opener_label,
+                            )
+
+                            channel_url = f"https://discord.com/channels/{guild_id_str}/{channel_id}"
+                            asyncio.create_task(
+                                notifier.notify_claim(
+                                    account_name=acct_label,
+                                    channel_name=channel_name,
+                                    guild_name=guild_name,
+                                    opener_name=opener_label,
+                                    channel_url=channel_url,
+                                    claiming_client=self._client,
+                                    fallback_clients=[c for c, _ in get_connected_clients()],
+                                )
+                            )
+
+                            notif_id = server_cfg.get("notification_channel_id", 0)
+                            if notif_id and self._client:
+                                try:
+                                    await self._client.send_channel_message(
+                                        str(notif_id),
+                                        f"Auto-claimed **#{channel_name}** ({self.display_name()})\n{channel_url}",
+                                    )
+                                except Exception:
+                                    pass
+                            return True
+                        except Exception as e:
+                            log.error(f"[{self.display_name()}] Failed to click Claim: {e}")
+                            self.last_error = str(e)
+                            state.notify("error", {"account_id": self.account_id, "message": str(e)})
+                            return False
+            return False
+        finally:
+            self._in_flight_channels.discard(channel_id)
+
+    def _run_loop(self, token: str):
+        self._loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(self._loop)
+
+        client = DiscordLiteClient(token)
+        self._client = client
+        self._claimed_channel_ids = set()
+        self._in_flight_channels = set()
+
+        @client.on("connect")
+        async def on_connect():
+            self.is_connected = True
+            self.last_error = ""
+            self.sync_state()
+            log.info(f"[{self.display_name()}] WebSocket connected to Discord")
+            state.notify("connected", {"account_id": self.account_id})
+
+        @client.on("ready")
+        async def on_ready():
+            self.is_connected = True
+            self.last_error = ""
+            self.sync_state()
+            log.info(f"[{self.display_name()}] Logged in — {len(client.guilds)} guilds")
+            state.notify("connected", {"account_id": self.account_id})
+
+        @client.on("guild_available")
+        async def on_guild_available(guild):
+            self.sync_state()
+            state.notify("connected", {"account_id": self.account_id})
+
+        @client.on("resumed")
+        async def on_resumed():
+            self.is_connected = True
+            self.last_error = ""
+            self.sync_state()
+            log.info(f"[{self.display_name()}] Session resumed")
+            state.notify("connected", {"account_id": self.account_id})
+
+        @client.on("channel_create")
+        async def on_channel_create(channel):
+            if channel.get("type") != 0:  # Text channel only
+                return
+            guild_id_str = str(channel.get("guild_id", ""))
+            if not guild_id_str:
+                return
+            server_cfg = cfg.get_server(self.account_id, guild_id_str)
+            if not server_cfg or not server_cfg.get("enabled", False):
+                return
+
+            guild_name = (client.guilds.get(guild_id_str) or {}).get("name", guild_id_str)
+            log.info(f"[{self.display_name()}] New channel: #{channel.get('name', '')} in {guild_name}")
+            await asyncio.sleep(cfg.get_delay())
+            await self._try_claim(channel, guild_id_str)
+
+        @client.on("message")
+        async def on_message(message):
+            guild_id_str = str(message.get("guild_id") or "")
+            if not guild_id_str:
+                return
+            author = message.get("author") or {}
+            if not author.get("bot"):
+                return
+
+            channel_id = str(message.get("channel_id", ""))
+            if not channel_id:
+                return
+            if channel_id in self._claimed_channel_ids or channel_id in self._in_flight_channels:
+                return
+
+            server_cfg = cfg.get_server(self.account_id, guild_id_str)
+            if not server_cfg or not server_cfg.get("enabled", False):
+                return
+
+            buttons = iter_buttons(message.get("components", []))
+            if not any(_is_claim_button(b) for b in buttons):
+                return
+
+            channel = client.channels.get(channel_id) or {"id": channel_id, "name": channel_id, "guild_id": guild_id_str}
+            log.info(f"[{self.display_name()}] Claim button in #{channel.get('name', channel_id)}")
+            await self._try_claim(channel, guild_id_str, target_message=message)
+
+        @client.on("network_error")
+        async def on_network_error(msg: str):
+            self.is_connected = False
+            self.last_error = msg
+            state.notify("disconnected", {"account_id": self.account_id})
+
+        @client.on("disconnect")
+        async def on_disconnect():
+            self.is_connected = False
+            log.info(f"[{self.display_name()}] WebSocket disconnected (auto-reconnecting)")
+            state.notify("disconnected", {"account_id": self.account_id})
+
+        try:
+            self._loop.run_until_complete(client.start())
+        except LoginError:
+            self.last_error = "Invalid or expired token"
+            log.error(f"[{self.display_name()}] Invalid or expired token")
+            state.notify("error", {"account_id": self.account_id, "message": "Invalid or expired token"})
+        except Exception as e:
+            self.last_error = f"Error: {type(e).__name__}"
+            log.error(f"[{self.display_name()}] Error: {type(e).__name__}: {e}")
+            state.notify("error", {"account_id": self.account_id, "message": self.last_error})
+        finally:
+            self.is_running = False
+            self.is_connected = False
+            self._client = None
+            try:
+                self._loop.close()
+            except Exception:
+                pass
+            self._loop = None
+            state.notify("stopped", {"account_id": self.account_id})
+
+    def start(self):
+        with self._op_lock:
+            if self.is_running:
+                return
+            acc = cfg.get_account(self.account_id)
+            token = acc.get("token", "").strip()
+            if not token:
+                self.last_error = "Missing or corrupted token"
+                state.notify("error", {"account_id": self.account_id, "message": self.last_error})
+                return
+
+            self.is_running = True
+            self.last_error = ""
+            state.notify("starting", {"account_id": self.account_id})
+
+            self._thread = threading.Thread(target=self._run_loop, args=(token,), daemon=True)
+            self._thread.start()
+
+    def stop(self):
+        with self._op_lock:
+            if self._client and self._loop and self.is_running:
+                try:
+                    asyncio.run_coroutine_threadsafe(self._client.close(), self._loop)
+                except Exception:
+                    pass
+            self.is_running = False
+            self.is_connected = False
+            state.notify("stopped", {"account_id": self.account_id})
+
+
+# ── Manager Registry ─────────────────────────────────────────────────────────
+
+_runners_lock = threading.Lock()
+_runners: dict[str, AccountRunner] = {}
+
+
+def sync_runners_with_config():
+    """Ensure every configured account has a runner and deleted accounts are cleaned up."""
+    accounts = cfg.get_accounts()
+    valid_ids = {acc["id"] for acc in accounts}
+    with _runners_lock:
+        for acc in accounts:
+            aid = acc["id"]
+            if aid not in _runners:
+                _runners[aid] = AccountRunner(aid)
+        for stale_id in [rid for rid in _runners if rid not in valid_ids]:
+            _runners[stale_id].stop()
+            del _runners[stale_id]
+
+
+def get_runner(account_id: str) -> Optional[AccountRunner]:
+    sync_runners_with_config()
+    with _runners_lock:
+        return _runners.get(account_id)
+
+
+def get_all_runners() -> list[AccountRunner]:
+    sync_runners_with_config()
+    with _runners_lock:
+        return list(_runners.values())
+
+
+def start_account(account_id: str):
+    runner = get_runner(account_id)
+    if runner:
+        runner.start()
+
+
+def stop_account(account_id: str):
+    runner = get_runner(account_id)
+    if runner:
+        runner.stop()
+
+
+def remove_runner(account_id: str):
+    with _runners_lock:
+        runner = _runners.pop(account_id, None)
+        if runner:
+            runner.stop()
+
+
+def start_all():
+    for runner in get_all_runners():
+        runner.start()
+
+
+def stop_all():
+    for runner in get_all_runners():
+        runner.stop()
+
+
+def sync_all():
+    for runner in get_all_runners():
+        runner.sync_state()
+
+
+def is_any_running() -> bool:
+    return any(r.is_running for r in get_all_runners())
+
+
+def get_connected_clients() -> list[tuple]:
+    with _runners_lock:
+        return [
+            (r._client, r._loop)
+            for r in _runners.values()
+            if r._client and r._loop and r.is_connected
+        ]

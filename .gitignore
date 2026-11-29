@@ -1,0 +1,12 @@
+.venv/
+.buildozer/
+bin/
+__pycache__/
+*.pyc
+*.pyo
+*.log
+*.tmp
+*.bak
+app/config.json
+app/.device.key
+app/.ipc_token
