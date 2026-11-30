@@ -476,6 +476,7 @@ class GlassInput(BoxLayout):
     icon_name = StringProperty("")
     password = BooleanProperty(False)
     on_text_cb = ObjectProperty(None, allownone=True)
+    on_validate_cb = ObjectProperty(None, allownone=True)
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
@@ -514,7 +515,11 @@ class GlassInput(BoxLayout):
         self.add_widget(self._icon)
         self.add_widget(self._input)
 
-        self._input.bind(text=self._on_inner_text, focus=self._on_focus)
+        self._input.bind(
+            text=self._on_inner_text,
+            focus=self._on_focus,
+            on_text_validate=self._on_validate,
+        )
         self.bind(
             pos=self._sync,
             size=self._sync,
@@ -546,6 +551,10 @@ class GlassInput(BoxLayout):
         if self.on_text_cb:
             self.on_text_cb(value)
 
+    def _on_validate(self, *_):
+        if self.on_validate_cb:
+            self.on_validate_cb(self._input.text)
+
     def _on_focus(self, instance, focused):
         if focused:
             self._bg_color.rgba = (1, 1, 1, 0.12)
@@ -562,6 +571,92 @@ class GlassInput(BoxLayout):
         self._bg.pos = self.pos
         self._bg.size = self.size
         self._rim.rounded_rectangle = (self.x, self.y, self.width, self.height, dp(16))
+
+
+class CompactServerRow(ButtonBehavior, BoxLayout):
+    """Lightweight server card with 2 GPU instructions for smooth 60fps scrolling."""
+
+    def __init__(self, name: str, meta: str, enabled: bool, **kwargs):
+        super().__init__(**kwargs)
+        self.orientation = "vertical"
+        self.size_hint_y = None
+        self.height = dp(82)
+        self.padding = (dp(14), dp(10))
+        self.spacing = dp(4)
+
+        tint = (0.10, 0.72, 0.45, 0.12) if enabled else (1, 1, 1, 0.075)
+        rim = (0.34, 0.90, 0.65, 0.34) if enabled else (1, 1, 1, 0.18)
+
+        with self.canvas.before:
+            self._bg_col = Color(*tint)
+            self._bg = RoundedRectangle(pos=self.pos, size=self.size, radius=[dp(18)])
+            self._rim_col = Color(*rim)
+            self._rim = Line(
+                rounded_rectangle=(self.x, self.y, self.width, self.height, dp(18)),
+                width=1.0,
+            )
+
+        top_row = BoxLayout(orientation="horizontal", size_hint_y=None, height=dp(24), spacing=dp(8))
+        name_lbl = Label(
+            text=name,
+            font_size=dp(15),
+            bold=True,
+            color=(0.98, 0.99, 1.0, 1.0),
+            halign="left",
+            valign="middle",
+            shorten=True,
+            shorten_from="right",
+        )
+        name_lbl.bind(size=lambda w, s: setattr(w, "text_size", (s[0], None)))
+
+        badge = Label(
+            text="ACTIVE" if enabled else "OFF",
+            font_size=dp(11),
+            bold=True,
+            color=(0.35, 0.95, 0.64, 1) if enabled else (0.60, 0.68, 0.78, 0.85),
+            size_hint=(None, 1),
+            width=dp(52),
+            halign="right",
+            valign="middle",
+        )
+        badge.bind(size=lambda w, s: setattr(w, "text_size", (s[0], None)))
+        top_row.add_widget(name_lbl)
+        top_row.add_widget(badge)
+
+        bot_row = BoxLayout(orientation="horizontal", size_hint_y=None, height=dp(22), spacing=dp(8))
+        meta_lbl = Label(
+            text=meta,
+            font_size=dp(12),
+            color=(0.66, 0.74, 0.86, 0.92),
+            halign="left",
+            valign="middle",
+            shorten=True,
+            shorten_from="right",
+        )
+        meta_lbl.bind(size=lambda w, s: setattr(w, "text_size", (s[0], None)))
+
+        action_lbl = Label(
+            text="Configure >",
+            font_size=dp(12),
+            bold=True,
+            color=(0.45, 0.76, 1.0, 0.98) if not enabled else (0.38, 0.95, 0.68, 0.98),
+            size_hint=(None, 1),
+            width=dp(82),
+            halign="right",
+            valign="middle",
+        )
+        action_lbl.bind(size=lambda w, s: setattr(w, "text_size", (s[0], None)))
+        bot_row.add_widget(meta_lbl)
+        bot_row.add_widget(action_lbl)
+
+        self.add_widget(top_row)
+        self.add_widget(bot_row)
+        self.bind(pos=self._sync, size=self._sync)
+
+    def _sync(self, *_):
+        self._bg.pos = self.pos
+        self._bg.size = self.size
+        self._rim.rounded_rectangle = (self.x, self.y, self.width, self.height, dp(18))
 
 
 class GlassChip(BoxLayout):

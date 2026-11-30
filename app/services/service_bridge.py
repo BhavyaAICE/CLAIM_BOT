@@ -30,17 +30,24 @@ _SERVICE_BOOT_GRACE_SEC = 6.0
 _server: Optional[ThreadingHTTPServer] = None
 _ipc_token_cache: Optional[str] = None
 _ipc_lock = threading.Lock()
-_service_starter: Optional[Callable[[], None]] = None
+_service_starter: Optional[Callable[[str], None]] = None
+_service_stopper: Optional[Callable[[], None]] = None
 _startup_ts = time.monotonic()
 _remote_ever_connected = False
 _using_fallback = False
 _starter_retried = False
 
 
-def set_service_starter(fn: Optional[Callable[[], None]]):
+def set_service_starter(fn: Optional[Callable[[str], None]]):
     """Register callback to (re)start the Android foreground service."""
     global _service_starter
     _service_starter = fn
+
+
+def set_service_stopper(fn: Optional[Callable[[], None]]):
+    """Register callback inside service_ticketbot.py to stop foreground monitoring."""
+    global _service_stopper
+    _service_stopper = fn
 
 
 def _get_ipc_token(force_reload: bool = False) -> str:
@@ -128,17 +135,30 @@ def _handle_action(payload: dict) -> dict:
 
     if action == "start_account" and aid:
         cfg.load()
+        cfg.set_monitoring_active(True)
         bot_engine.start_account(aid)
     elif action == "stop_account" and aid:
         bot_engine.stop_account(aid)
+        if not bot_engine.is_any_running():
+            cfg.set_monitoring_active(False)
+            if _service_stopper:
+                _service_stopper()
     elif action == "remove_account" and aid:
         bot_engine.remove_runner(aid)
         cfg.load()
+        if not bot_engine.is_any_running():
+            cfg.set_monitoring_active(False)
+            if _service_stopper:
+                _service_stopper()
     elif action == "start_all":
         cfg.load()
+        cfg.set_monitoring_active(True)
         bot_engine.start_all()
     elif action == "stop_all":
         bot_engine.stop_all()
+        cfg.set_monitoring_active(False)
+        if _service_stopper:
+            _service_stopper()
     elif action == "reload_config":
         cfg.load()
         bot_engine.sync_runners_with_config()
@@ -222,6 +242,19 @@ def start_server():
     t.start()
 
 
+def stop_server():
+    """Shut down the localhost IPC server cleanly."""
+    global _server
+    srv = _server
+    _server = None
+    if srv is not None:
+        try:
+            srv.shutdown()
+            srv.server_close()
+        except Exception:
+            pass
+
+
 # ── Client API (used by main.py on both Desktop and Android) ─────────────────
 
 def _remote_get(path: str) -> Optional[dict]:
@@ -232,7 +265,7 @@ def _remote_get(path: str) -> Optional[dict]:
                 headers={"X-Bridge-Token": _get_ipc_token(force_reload=reload_tok)},
                 method="GET",
             )
-            with urllib.request.urlopen(req, timeout=1.5) as resp:
+            with urllib.request.urlopen(req, timeout=0.6) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as err:
             if err.code == 401 and not reload_tok:
@@ -256,7 +289,7 @@ def _remote_post(path: str, payload: dict) -> bool:
                 },
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=2.0):
+            with urllib.request.urlopen(req, timeout=0.8):
                 return True
         except urllib.error.HTTPError as err:
             if err.code == 401 and not reload_tok:
@@ -267,58 +300,73 @@ def _remote_post(path: str, payload: dict) -> bool:
     return False
 
 
-def _try_recover_service():
+def _try_recover_service(arg: str = "start_all"):
     global _starter_retried
     if not _starter_retried and _service_starter is not None:
         _starter_retried = True
         try:
-            _service_starter()
+            _service_starter(arg)
         except Exception:
             pass
+
+
+def _stopped_snapshot(status_msg: str = "") -> dict:
+    accounts = cfg.get_accounts()
+    return {
+        "runners": [
+            {
+                "account_id": acc["id"],
+                "display_name": f"@{acc['username']}" if acc.get("username") else f"ID {acc.get('user_id') or acc['id'][:6]}",
+                "username": acc.get("username", ""),
+                "user_id": acc.get("user_id", ""),
+                "is_running": False,
+                "is_connected": False,
+                "guild_count": len(acc.get("servers", {})),
+                "last_error": status_msg,
+            }
+            for acc in accounts
+        ],
+        "any_running": False,
+        "total_claimed": bot_engine.state.total_claimed,
+        "claims": bot_engine.state.get_claims(),
+    }
 
 
 def get_snapshot() -> dict:
     global _remote_ever_connected, _using_fallback
     if platform == "android":
+        cfg.load_if_changed()
+        if not cfg.get_monitoring_active():
+            if _using_fallback:
+                _using_fallback = False
+                bot_engine.stop_all()
+            return _stopped_snapshot("")
+
         data = _remote_get("/status")
         if data and "runners" in data:
             _remote_ever_connected = True
             if _using_fallback:
                 _using_fallback = False
                 bot_engine.stop_all()
-            cfg.load()
+            cfg.load_if_changed()
             return data
 
-        _try_recover_service()
+        accounts = cfg.get_accounts()
+        if not accounts:
+            return _stopped_snapshot("")
+
+        _try_recover_service("start_all")
 
         if _using_fallback or (not _remote_ever_connected and (time.monotonic() - _startup_ts) > _SERVICE_BOOT_GRACE_SEC):
             _using_fallback = True
             return build_local_snapshot()
 
-        accounts = cfg.get_accounts()
-        return {
-            "runners": [
-                {
-                    "account_id": acc["id"],
-                    "display_name": f"@{acc['username']}" if acc.get("username") else f"ID {acc.get('user_id') or acc['id'][:6]}",
-                    "username": acc.get("username", ""),
-                    "user_id": acc.get("user_id", ""),
-                    "is_running": False,
-                    "is_connected": False,
-                    "guild_count": len(acc.get("servers", {})),
-                    "last_error": "Background service starting...",
-                }
-                for acc in accounts
-            ],
-            "any_running": False,
-            "total_claimed": 0,
-            "claims": [],
-        }
+        return _stopped_snapshot("Background service starting...")
     return build_local_snapshot()
 
 
-def _dispatch_action(payload: dict, local_fn: Callable[[], None]):
-    global _remote_ever_connected, _using_fallback
+def _dispatch_action(payload: dict, local_fn: Callable[[], None], start_service_arg: str = ""):
+    global _remote_ever_connected, _using_fallback, _startup_ts, _starter_retried
     if platform == "android":
         if _remote_post("/action", payload):
             _remote_ever_connected = True
@@ -326,20 +374,41 @@ def _dispatch_action(payload: dict, local_fn: Callable[[], None]):
                 _using_fallback = False
                 bot_engine.stop_all()
             return
-        _try_recover_service()
-        _using_fallback = True
-    local_fn()
+        if start_service_arg:
+            _startup_ts = time.monotonic()
+            _starter_retried = False
+            _remote_ever_connected = False
+            _try_recover_service(start_service_arg)
+            return
+        if _using_fallback:
+            local_fn()
+            return
+    else:
+        local_fn()
 
 
 def start_account(account_id: str):
+    cfg.set_monitoring_active(True)
     def _local():
-        cfg.load()
+        cfg.load_if_changed()
         bot_engine.start_account(account_id)
-    _dispatch_action({"action": "start_account", "account_id": account_id}, _local)
+    _dispatch_action({"action": "start_account", "account_id": account_id}, _local, start_service_arg=f"start:{account_id}")
 
 
 def stop_account(account_id: str):
-    _dispatch_action({"action": "stop_account", "account_id": account_id}, lambda: bot_engine.stop_account(account_id))
+    global _using_fallback
+    if platform == "android":
+        bot_engine.stop_account(account_id)
+        if _remote_post("/action", {"action": "stop_account", "account_id": account_id}):
+            data = _remote_get("/status")
+            if data and not data.get("any_running"):
+                cfg.set_monitoring_active(False)
+                _using_fallback = False
+        elif not bot_engine.is_any_running():
+            cfg.set_monitoring_active(False)
+            _using_fallback = False
+    else:
+        bot_engine.stop_account(account_id)
 
 
 def remove_account(account_id: str):
@@ -347,25 +416,40 @@ def remove_account(account_id: str):
 
 
 def start_all():
+    cfg.set_monitoring_active(True)
     def _local():
-        cfg.load()
+        cfg.load_if_changed()
         bot_engine.start_all()
-    _dispatch_action({"action": "start_all"}, _local)
+    _dispatch_action({"action": "start_all"}, _local, start_service_arg="start_all")
 
 
 def stop_all():
-    _dispatch_action({"action": "stop_all"}, bot_engine.stop_all)
+    global _using_fallback, _starter_retried
+    cfg.set_monitoring_active(False)
+    _using_fallback = False
+    _starter_retried = False
+    bot_engine.stop_all()
+    if platform == "android":
+        _remote_post("/action", {"action": "stop_all"})
 
 
 def reload_config():
     def _local():
-        cfg.load()
+        cfg.load_if_changed()
         bot_engine.sync_runners_with_config()
-    _dispatch_action({"action": "reload_config"}, _local)
+    if platform == "android":
+        if not _remote_post("/action", {"action": "reload_config"}):
+            _local()
+    else:
+        _local()
 
 
 def test_notification():
     def _local():
-        cfg.load()
+        cfg.load_if_changed()
         notifier.send_test_notification(clients=bot_engine.get_connected_clients())
-    _dispatch_action({"action": "test_notification"}, _local)
+    if platform == "android":
+        if not _remote_post("/action", {"action": "test_notification"}):
+            _local()
+    else:
+        _local()

@@ -171,6 +171,7 @@ class AccountRunner:
         self._op_lock = threading.Lock()
         self._claimed_channel_ids: set[str] = set()
         self._in_flight_channels: set[str] = set()
+        self._synced_guild_map: dict[str, str] = {}
 
     def display_name(self) -> str:
         if self.username:
@@ -196,9 +197,11 @@ class AccountRunner:
 
         guilds = list(self._client.guilds.values())
         if guilds:
-            self.guilds = [{"id": g["id"], "name": g["name"]} for g in guilds]
-            for g in guilds:
-                cfg.ensure_server(self.account_id, g["id"], g["name"])
+            cur_map = {str(g["id"]): str(g.get("name", "")) for g in guilds}
+            if cur_map != self._synced_guild_map:
+                self._synced_guild_map = cur_map
+                self.guilds = [{"id": g["id"], "name": g["name"]} for g in guilds]
+                cfg.ensure_servers_batch(self.account_id, self.guilds)
 
     async def _try_claim(self, channel: dict, guild_id_str: str, target_message: Optional[dict] = None) -> bool:
         channel_id = str(channel.get("id", ""))

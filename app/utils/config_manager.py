@@ -32,6 +32,7 @@ KEY_PATH = CONFIG_DIR / ".device.key"
 
 _lock = threading.Lock()
 _config: dict = {}
+_last_loaded_mtime_ns: int = -1
 
 _WEBHOOK_RE = re.compile(
     r"^https://(?:(?:canary|ptb)\.)?discord(?:app)?\.com/api/webhooks/\d{17,22}/[A-Za-z0-9_\-]{20,}$"
@@ -164,6 +165,7 @@ def _default_config() -> dict:
         "accounts": {},
         "claim_keywords": ["claim"],
         "auto_claim_delay": 0.3,
+        "monitoring_active": True,
         "notifications": {
             "push_enabled": True,
             "sound_enabled": True,
@@ -249,7 +251,7 @@ def _migrate_and_encrypt_unlocked() -> bool:
 
 
 def load() -> dict:
-    global _config
+    global _config, _last_loaded_mtime_ns
     with _lock:
         if CONFIG_PATH.exists():
             try:
@@ -271,10 +273,26 @@ def load() -> dict:
 
         if _migrate_and_encrypt_unlocked():
             _save_unlocked()
+        try:
+            _last_loaded_mtime_ns = CONFIG_PATH.stat().st_mtime_ns
+        except OSError:
+            _last_loaded_mtime_ns = -1
+    return _config
+
+
+def load_if_changed() -> dict:
+    """Reload config.json only when its file modification timestamp changed."""
+    try:
+        mtime = CONFIG_PATH.stat().st_mtime_ns
+    except OSError:
+        mtime = -1
+    if mtime != _last_loaded_mtime_ns or not _config:
+        return load()
     return _config
 
 
 def _save_unlocked():
+    global _last_loaded_mtime_ns
     CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = CONFIG_PATH.with_suffix(".json.tmp")
     with open(tmp_path, "w", encoding="utf-8") as f:
@@ -282,6 +300,10 @@ def _save_unlocked():
     _restrict_permissions(tmp_path)
     os.replace(tmp_path, CONFIG_PATH)
     _restrict_permissions(CONFIG_PATH)
+    try:
+        _last_loaded_mtime_ns = CONFIG_PATH.stat().st_mtime_ns
+    except OSError:
+        pass
 
 
 def save():
@@ -304,6 +326,19 @@ def set_claim_keywords(keywords: list[str]):
     with _lock:
         _config["claim_keywords"] = cleaned or ["claim"]
         _save_unlocked()
+
+
+def get_monitoring_active() -> bool:
+    with _lock:
+        return bool(_config.get("monitoring_active", True))
+
+
+def set_monitoring_active(active: bool):
+    val = bool(active)
+    with _lock:
+        if _config.get("monitoring_active") is not val:
+            _config["monitoring_active"] = val
+            _save_unlocked()
 
 
 def get_delay() -> float:
@@ -447,6 +482,32 @@ def ensure_server(account_id: str, guild_id: str, name: str = "") -> dict:
             servers[guild_id]["name"] = name
             _save_unlocked()
         return json.loads(json.dumps(servers[guild_id]))
+
+
+def ensure_servers_batch(account_id: str, guilds: list[dict]) -> int:
+    """Register or update many guilds in one atomic config write."""
+    added = 0
+    changed = False
+    with _lock:
+        acc = _config.get("accounts", {}).get(account_id)
+        if not acc:
+            return 0
+        servers = acc.setdefault("servers", {})
+        for g in guilds:
+            gid = str(g.get("id", ""))
+            name = str(g.get("name", ""))
+            if not gid:
+                continue
+            if gid not in servers:
+                servers[gid] = _default_server(gid, name)
+                added += 1
+                changed = True
+            elif name and servers[gid].get("name") != name:
+                servers[gid]["name"] = name
+                changed = True
+        if changed:
+            _save_unlocked()
+    return added
 
 
 def set_server_enabled(account_id: str, guild_id: str, enabled: bool):

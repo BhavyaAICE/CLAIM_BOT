@@ -38,6 +38,7 @@ from kivy.utils import platform
 from app.services import bot_engine, notifier, service_bridge
 from app.ui.liquid_glass import (
     AmbientBackground,
+    CompactServerRow,
     GlassButton,
     GlassCard,
     GlassChip,
@@ -192,8 +193,14 @@ class TicketClaimerApp(App):
     _last_pills_key = None
     _last_servers_key = None
     _last_saved_accounts_key = None
+    _last_claims_key = None
     _last_seen_claimed_count = 0
     _server_search_query = ""
+    _show_all_servers = False
+    _search_ev = None
+    _event_refresh_ev = None
+    _poll_in_flight = False
+    _latest_snapshot = None
 
     def build(self):
         self.title = "Ticket Claimer"
@@ -482,6 +489,7 @@ class TicketClaimerApp(App):
             hint_text="Search servers by name or ID...",
             icon_name="search",
             on_text_cb=self.on_server_search,
+            on_validate_cb=self.on_server_search_validate,
         )
         clear_btn = GlassIconButton(
             icon_name="close",
@@ -497,21 +505,21 @@ class TicketClaimerApp(App):
         layout.add_widget(top_box)
 
         # Scrollable Server Cards
-        scroll = ScrollView(do_scroll_x=False, bar_width=dp(3))
+        self.servers_scroll = ScrollView(do_scroll_x=False, bar_width=dp(3))
         scroll_inner = BoxLayout(
             orientation="vertical",
             size_hint_y=None,
             padding=(dp(16), dp(4), dp(16), dp(100)),
-            spacing=dp(12),
+            spacing=dp(10),
         )
         scroll_inner.bind(minimum_height=scroll_inner.setter("height"))
 
-        self.servers_list = BoxLayout(orientation="vertical", size_hint_y=None, spacing=dp(12))
+        self.servers_list = BoxLayout(orientation="vertical", size_hint_y=None, spacing=dp(10))
         self.servers_list.bind(minimum_height=self.servers_list.setter("height"))
         scroll_inner.add_widget(self.servers_list)
 
-        scroll.add_widget(scroll_inner)
-        layout.add_widget(scroll)
+        self.servers_scroll.add_widget(scroll_inner)
+        layout.add_widget(self.servers_scroll)
         screen.add_widget(layout)
         return screen
 
@@ -833,10 +841,11 @@ class TicketClaimerApp(App):
         self._load_notification_ui()
         notifier.register_in_app_callback(self._on_in_app_notification)
         bot_engine.state.add_listener(self._on_bot_event)
-        Clock.schedule_interval(self._refresh_ui, 1.5)
+        Clock.schedule_interval(self._trigger_snapshot_poll, 2.0)
+        self._trigger_snapshot_poll()
 
-        if not service_bridge.is_remote_mode() and cfg.get_accounts():
-            Clock.schedule_once(lambda dt: service_bridge.start_all(), 0.8)
+        if not service_bridge.is_remote_mode() and cfg.get_accounts() and cfg.get_monitoring_active():
+            Clock.schedule_once(lambda dt: self._run_bridge_async(service_bridge.start_all), 0.6)
 
     def _on_in_app_notification(self, title: str, body: str):
         Clock.schedule_once(lambda dt: self._show_banner(title, body))
@@ -865,35 +874,44 @@ class TicketClaimerApp(App):
     def switch_tab(self, tab_name: str):
         self._current_tab = tab_name
         self.sm.current = tab_name
+        runners = (self._latest_snapshot or {}).get("runners")
         if tab_name == "servers":
             self._last_servers_key = None
-            self._refresh_account_pills()
-            self._refresh_servers()
+            self._refresh_account_pills(runners)
+            self._refresh_servers(runners)
         elif tab_name == "settings":
             self._last_saved_accounts_key = None
-            self._refresh_saved_accounts()
+            self._refresh_saved_accounts(runners)
 
     def go_back_to_servers(self):
         self.dock.select_tab("servers")
 
+    def _run_bridge_async(self, fn, *args):
+        def _worker():
+            try:
+                fn(*args)
+                snap = service_bridge.get_snapshot()
+                Clock.schedule_once(lambda dt: self._apply_snapshot(snap))
+            except Exception:
+                pass
+        threading.Thread(target=_worker, daemon=True).start()
+
     # ── Multi-Token Controls ─────────────────────────────────────────────
 
     def toggle_account_bot(self, account_id: str, currently_running: bool):
-        if currently_running:
-            service_bridge.stop_account(account_id)
-        else:
-            service_bridge.start_account(account_id)
         self._last_accounts_key = None
-        self._refresh_ui()
+        if currently_running:
+            self._run_bridge_async(service_bridge.stop_account, account_id)
+        else:
+            self._run_bridge_async(service_bridge.start_account, account_id)
 
     def toggle_all_bots(self):
-        snap = service_bridge.get_snapshot()
-        if snap.get("any_running"):
-            service_bridge.stop_all()
-        else:
-            service_bridge.start_all()
+        snap = self._latest_snapshot or service_bridge.get_snapshot()
         self._last_accounts_key = None
-        self._refresh_ui()
+        if snap.get("any_running"):
+            self._run_bridge_async(service_bridge.stop_all)
+        else:
+            self._run_bridge_async(service_bridge.start_all)
 
     def add_token_account(self):
         token = self.token_input.text.strip()
@@ -1156,13 +1174,17 @@ class TicketClaimerApp(App):
 
     def select_server_account(self, account_id: str):
         self._selected_account_id = account_id
+        self._show_all_servers = False
         self._last_servers_key = None
-        self._refresh_account_pills()
-        self._refresh_servers()
+        runners = (self._latest_snapshot or {}).get("runners")
+        self._refresh_account_pills(runners)
+        self._refresh_servers(runners, reset_scroll=True)
 
     def _refresh_account_pills(self, runners_data: list[dict] = None):
         if runners_data is None:
-            runners_data = service_bridge.get_snapshot().get("runners", [])
+            runners_data = (self._latest_snapshot or {}).get("runners")
+            if runners_data is None:
+                runners_data = service_bridge.get_snapshot().get("runners", [])
         if runners_data and not any(r["account_id"] == self._selected_account_id for r in runners_data):
             self._selected_account_id = runners_data[0]["account_id"]
 
@@ -1196,27 +1218,57 @@ class TicketClaimerApp(App):
             btn.bind(on_release=lambda *_, aid=r["account_id"]: self.select_server_account(aid))
             self.account_pills_row.add_widget(btn)
 
+    def _apply_search_filter(self, dt=None):
+        self._search_ev = None
+        runners = (self._latest_snapshot or {}).get("runners")
+        self._refresh_servers(runners, reset_scroll=True)
+
     def on_server_search(self, query: str):
         self._server_search_query = query.strip().lower()
-        self._refresh_servers()
+        self._show_all_servers = False
+        if self._search_ev:
+            self._search_ev.cancel()
+        self._search_ev = Clock.schedule_once(self._apply_search_filter, 0.16)
+
+    def on_server_search_validate(self, query: str):
+        self._server_search_query = query.strip().lower()
+        self._show_all_servers = False
+        if self._search_ev:
+            self._search_ev.cancel()
+        self._apply_search_filter()
 
     def clear_server_search(self):
+        if self._search_ev:
+            self._search_ev.cancel()
+            self._search_ev = None
         self.server_search_input.text = ""
         self._server_search_query = ""
-        self._refresh_servers()
+        self._show_all_servers = False
+        runners = (self._latest_snapshot or {}).get("runners")
+        self._refresh_servers(runners, reset_scroll=True)
 
-    def _refresh_servers(self, runners_data: list[dict] = None):
+    def _expand_all_servers(self):
+        self._show_all_servers = True
+        self._last_servers_key = None
+        runners = (self._latest_snapshot or {}).get("runners")
+        self._refresh_servers(runners)
+
+    def _refresh_servers(self, runners_data: list[dict] = None, reset_scroll: bool = False):
         if runners_data is None:
-            runners_data = service_bridge.get_snapshot().get("runners", [])
+            runners_data = (self._latest_snapshot or {}).get("runners")
+            if runners_data is None:
+                runners_data = service_bridge.get_snapshot().get("runners", [])
         if not runners_data:
-            self.servers_list.clear_widgets()
-            self.servers_list.add_widget(
-                _make_label(
-                    "No accounts saved yet. Add a token in Settings first.",
-                    font_size=13.5,
-                    color=(0.64, 0.72, 0.84, 0.92),
+            if not self._last_servers_key == ("no_accounts",):
+                self._last_servers_key = ("no_accounts",)
+                self.servers_list.clear_widgets()
+                self.servers_list.add_widget(
+                    _make_label(
+                        "No accounts saved yet. Add a token in Settings first.",
+                        font_size=13.5,
+                        color=(0.64, 0.72, 0.84, 0.92),
+                    )
                 )
-            )
             return
 
         if not self._selected_account_id or not any(r["account_id"] == self._selected_account_id for r in runners_data):
@@ -1238,9 +1290,14 @@ class TicketClaimerApp(App):
 
         items.sort(key=lambda item: (not item[1].get("enabled", False), item[1].get("name", "").lower()))
 
+        max_rows = len(items) if self._show_all_servers else (60 if query else 30)
+        visible_items = items[:max_rows]
+
         servers_key = (
             aid,
             query,
+            self._show_all_servers,
+            len(items),
             tuple(
                 (
                     gid,
@@ -1250,7 +1307,7 @@ class TicketClaimerApp(App):
                     len(srv.get("tracked_users", [])),
                     len(srv.get("tracked_roles", [])),
                 )
-                for gid, srv in items
+                for gid, srv in visible_items
             ),
         )
         if servers_key == self._last_servers_key and len(self.servers_list.children) > 0:
@@ -1258,6 +1315,9 @@ class TicketClaimerApp(App):
         self._last_servers_key = servers_key
 
         self.servers_list.clear_widgets()
+        if reset_scroll and hasattr(self, "servers_scroll"):
+            self.servers_scroll.scroll_y = 1.0
+
         runner_info = next((r for r in runners_data if r["account_id"] == aid), None)
         acct_name = runner_info["display_name"] if runner_info else aid
 
@@ -1281,69 +1341,31 @@ class TicketClaimerApp(App):
             )
             return
 
-        for gid, srv in items:
+        for gid, srv in visible_items:
             enabled = srv.get("enabled", False)
-            prefixes = len(srv.get("prefixes", []))
-            users = len(srv.get("tracked_users", []))
-            roles = len(srv.get("tracked_roles", []))
+            meta_txt = (
+                f"Prefixes: {len(srv.get('prefixes', []))}   |   "
+                f"Users: {len(srv.get('tracked_users', []))}   |   "
+                f"Roles: {len(srv.get('tracked_roles', []))}"
+            )
+            row = CompactServerRow(
+                name=srv.get("name", gid),
+                meta=meta_txt,
+                enabled=enabled,
+            )
+            row.bind(on_release=lambda *_, a=aid, g=gid: self.open_server_detail(a, g))
+            self.servers_list.add_widget(row)
 
-            card = GlassCard(
-                orientation="vertical",
+        if len(items) > len(visible_items):
+            more_btn = GlassButton(
+                text=f"Showing {len(visible_items)} of {len(items)} — Tap to Show All",
+                variant="glass",
+                font_size=dp(12.5),
                 size_hint_y=None,
-                padding=dp(16),
-                spacing=dp(10),
-                tint_color=[0.10, 0.72, 0.45, 0.11] if enabled else [1, 1, 1, 0.075],
-                border_color=[0.34, 0.90, 0.65, 0.30] if enabled else [1, 1, 1, 0.18],
+                height=dp(42),
             )
-            card.bind(minimum_height=card.setter("height"))
-
-            top_row = BoxLayout(orientation="horizontal", size_hint_y=None, height=dp(26), spacing=dp(8))
-            name_lbl = Label(
-                text=srv.get("name", gid),
-                font_size=dp(15.5),
-                bold=True,
-                color=(0.98, 0.99, 1.0, 1.0),
-                halign="left",
-                valign="middle",
-                shorten=True,
-                shorten_from="right",
-            )
-            name_lbl.bind(size=lambda w, s: setattr(w, "text_size", (s[0], None)))
-
-            badge = Label(
-                text="ACTIVE" if enabled else "OFF",
-                font_size=dp(11),
-                bold=True,
-                color=(0.35, 0.95, 0.64, 1) if enabled else (0.60, 0.68, 0.78, 0.85),
-                size_hint=(None, 1),
-                width=dp(54),
-                halign="right",
-                valign="middle",
-            )
-            badge.bind(size=lambda w, s: setattr(w, "text_size", (s[0], None)))
-
-            top_row.add_widget(name_lbl)
-            top_row.add_widget(badge)
-            card.add_widget(top_row)
-
-            meta_lbl = _make_label(
-                f"Prefixes: {prefixes}   |   Users: {users}   |   Roles: {roles}",
-                font_size=12.5,
-                color=(0.66, 0.74, 0.86, 0.92),
-            )
-            card.add_widget(meta_lbl)
-
-            btn = GlassButton(
-                text="Configure",
-                icon_name="settings",
-                variant="prominent" if enabled else "glass",
-                size_hint_y=None,
-                height=dp(40),
-            )
-            btn.bind(on_release=lambda *_, a=aid, g=gid: self.open_server_detail(a, g))
-            card.add_widget(btn)
-
-            self.servers_list.add_widget(card)
+            more_btn.bind(on_release=lambda *_: self._expand_all_servers())
+            self.servers_list.add_widget(more_btn)
 
     # ── UI Refresh ───────────────────────────────────────────────────────
 
@@ -1422,7 +1444,7 @@ class TicketClaimerApp(App):
     def _refresh_saved_accounts(self, runners_data: list[dict] = None):
         accounts = cfg.get_accounts()
         if runners_data is None:
-            runners_data = service_bridge.get_snapshot().get("runners", [])
+            runners_data = (self._latest_snapshot or {}).get("runners") or []
         runners = {r["account_id"]: r for r in runners_data}
         key = tuple(
             (acc["id"], acc.get("username", ""), acc["token"][-6:] if acc.get("token") else "")
@@ -1454,8 +1476,28 @@ class TicketClaimerApp(App):
                 )
             )
 
+    def _trigger_snapshot_poll(self, dt=None):
+        """Fetch service/bot snapshot off the main UI thread so scrolling & typing never lag."""
+        if self._poll_in_flight:
+            return
+        self._poll_in_flight = True
+
+        def _worker():
+            try:
+                snap = service_bridge.get_snapshot()
+                Clock.schedule_once(lambda _dt: self._apply_snapshot(snap))
+            except Exception:
+                pass
+            finally:
+                self._poll_in_flight = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def _refresh_ui(self, dt=None):
-        snap = service_bridge.get_snapshot()
+        self._trigger_snapshot_poll()
+
+    def _apply_snapshot(self, snap: dict):
+        self._latest_snapshot = snap
         runners_data = snap.get("runners", [])
 
         total = len(runners_data)
@@ -1498,7 +1540,9 @@ class TicketClaimerApp(App):
 
         if self._current_tab == "servers":
             self._refresh_account_pills(runners_data)
-            self._refresh_servers(runners_data)
+            # Avoid interrupting Android keyboard/IME while user is actively typing
+            if not self.server_search_input._input.focus or self._last_servers_key is None:
+                self._refresh_servers(runners_data)
         elif self._current_tab == "settings":
             self._refresh_saved_accounts(runners_data)
 
@@ -1508,6 +1552,7 @@ class TicketClaimerApp(App):
         if claims is None:
             claims = bot_engine.state.get_claims()
         if not claims:
+            self._last_claims_key = ()
             self.no_claims_label.opacity = 1
             self.no_claims_label.height = dp(24)
             return
@@ -1516,8 +1561,13 @@ class TicketClaimerApp(App):
         self.no_claims_label.height = 0
 
         shown = claims[:10]
-        if len(self.claims_list.children) == len(shown):
+        claims_key = tuple(
+            (c.get("channel"), c.get("guild"), c.get("account_name"), c.get("time"))
+            for c in shown
+        )
+        if claims_key == self._last_claims_key and len(self.claims_list.children) == len(shown):
             return
+        self._last_claims_key = claims_key
 
         self.claims_list.clear_widgets()
         for claim in shown:
@@ -1557,7 +1607,11 @@ class TicketClaimerApp(App):
             self.claims_list.add_widget(row)
 
     def _on_bot_event(self, event: str, data: dict):
-        Clock.schedule_once(lambda dt: self._refresh_ui())
+        if self._event_refresh_ev is None:
+            def _fire(_dt):
+                self._event_refresh_ev = None
+                self._trigger_snapshot_poll()
+            self._event_refresh_ev = Clock.schedule_once(_fire, 0.20)
 
 
 # ── Android Foreground Service ───────────────────────────────────────────────
@@ -1565,19 +1619,23 @@ class TicketClaimerApp(App):
 _android_perm_requested = False
 
 
-def start_android_service():
-    """Request Android 13+ notification permission and start the background foreground service."""
+def request_android_permissions():
     global _android_perm_requested
+    if platform != "android" or _android_perm_requested:
+        return
+    _android_perm_requested = True
+    try:
+        from android.permissions import request_permissions  # type: ignore
+        request_permissions(["android.permission.POST_NOTIFICATIONS"])
+    except Exception:
+        pass
+
+
+def start_android_service(service_arg: str = "start_all"):
+    """Start the Android foreground service only when monitoring is requested."""
     if platform != "android":
         return
-    if not _android_perm_requested:
-        _android_perm_requested = True
-        try:
-            from android.permissions import request_permissions  # type: ignore
-            request_permissions(["android.permission.POST_NOTIFICATIONS"])
-        except Exception:
-            pass
-
+    request_android_permissions()
     try:
         from android import mActivity  # type: ignore
         from jnius import autoclass    # type: ignore
@@ -1589,7 +1647,7 @@ def start_android_service():
             except Exception:
                 pass
         service = autoclass(f"{pkg_name}.ServiceTicketbot")
-        service.start(mActivity, "")
+        service.start(mActivity, service_arg or "")
     except Exception as e:
         print(f"Could not start Android service: {e}")
 
@@ -1611,6 +1669,10 @@ def _install_exception_hooks():
 
 if __name__ == "__main__":
     _install_exception_hooks()
+    cfg.load()
     service_bridge.set_service_starter(start_android_service)
-    start_android_service()
+    if platform == "android":
+        request_android_permissions()
+        if cfg.get_accounts() and cfg.get_monitoring_active():
+            start_android_service("start_all")
     TicketClaimerApp().run()

@@ -8,7 +8,7 @@ Registered in buildozer.spec as 'Ticketbot:service_ticketbot.py:foreground'.
 import logging
 import os
 import sys
-import time
+import threading
 
 logging.getLogger().setLevel(logging.WARNING)
 for _noisy in ("asyncio", "PIL", "aiohttp"):
@@ -21,6 +21,8 @@ if service_dir not in sys.path:
 
 from app.services import bot_engine, service_bridge
 from app.utils import config_manager as cfg
+
+_stop_event = threading.Event()
 
 
 def start_foreground():
@@ -61,17 +63,61 @@ def start_foreground():
         print(f"Foreground service error: {e}")
 
 
+def stop_foreground_service():
+    """Stop Android foreground monitoring cleanly when all tokens are stopped."""
+    def _shutdown():
+        try:
+            service_bridge.stop_server()
+        except Exception:
+            pass
+        try:
+            from jnius import autoclass  # type: ignore
+            PythonService = autoclass("org.kivy.android.PythonService")
+            service = PythonService.mService
+            if service:
+                service.setAutoRestartService(False)
+                service.stopForeground(True)
+                service.stopSelf()
+        except Exception as e:
+            print(f"Stop foreground service error: {e}")
+        _stop_event.set()
+
+    # Delay briefly so the IPC HTTP 200 response reaches the UI cleanly first
+    threading.Timer(0.25, _shutdown).start()
+
+
 if __name__ == "__main__":
-    start_foreground()
+    arg = os.environ.get("PYTHON_SERVICE_ARGUMENT", "").strip()
     try:
         cfg.load()
     except Exception as e:
         print(f"Service config load error: {e}")
+
+    if arg == "stop" or (not arg and not cfg.get_monitoring_active()):
+        try:
+            from jnius import autoclass  # type: ignore
+            PythonService = autoclass("org.kivy.android.PythonService")
+            service = PythonService.mService
+            if service:
+                service.setAutoRestartService(False)
+                service.stopForeground(True)
+                service.stopSelf()
+        except Exception:
+            pass
+        sys.exit(0)
+
+    start_foreground()
+    service_bridge.set_service_stopper(stop_foreground_service)
     service_bridge.start_server()
     try:
-        bot_engine.start_all()
+        if arg.startswith("start:"):
+            target_id = arg.split(":", 1)[1].strip()
+            if target_id:
+                bot_engine.start_account(target_id)
+        else:
+            bot_engine.start_all()
     except Exception as e:
         print(f"Service bot start error: {e}")
 
-    while True:
-        time.sleep(30)
+    while not _stop_event.wait(30):
+        pass
