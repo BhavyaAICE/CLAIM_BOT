@@ -1562,21 +1562,33 @@ class TicketClaimerApp(App):
 
 # ── Android Foreground Service ───────────────────────────────────────────────
 
+_android_perm_requested = False
+
+
 def start_android_service():
     """Request Android 13+ notification permission and start the background foreground service."""
+    global _android_perm_requested
     if platform != "android":
         return
-    try:
-        from android.permissions import request_permissions  # type: ignore
-        request_permissions(["android.permission.POST_NOTIFICATIONS"])
-    except Exception:
-        pass
+    if not _android_perm_requested:
+        _android_perm_requested = True
+        try:
+            from android.permissions import request_permissions  # type: ignore
+            request_permissions(["android.permission.POST_NOTIFICATIONS"])
+        except Exception:
+            pass
 
     try:
         from android import mActivity  # type: ignore
         from jnius import autoclass    # type: ignore
 
-        service = autoclass("org.ticketclaimer.ServiceTicketbot")
+        pkg_name = "org.ticketclaimer.ticketclaimer"
+        if mActivity is not None:
+            try:
+                pkg_name = str(mActivity.getPackageName()) or pkg_name
+            except Exception:
+                pass
+        service = autoclass(f"{pkg_name}.ServiceTicketbot")
         service.start(mActivity, "")
     except Exception as e:
         print(f"Could not start Android service: {e}")
@@ -1599,5 +1611,6 @@ def _install_exception_hooks():
 
 if __name__ == "__main__":
     _install_exception_hooks()
+    service_bridge.set_service_starter(start_android_service)
     start_android_service()
     TicketClaimerApp().run()

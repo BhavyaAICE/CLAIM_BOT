@@ -57,6 +57,23 @@ def _get_or_create_master_key() -> bytes:
         except OSError:
             pass
     key = secrets.token_bytes(32)
+    try:
+        # Exclusive atomic create prevents multi-process race between UI and service
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+        fd = os.open(str(KEY_PATH), flags, 0o600)
+        try:
+            os.write(fd, key)
+        finally:
+            os.close(fd)
+        _restrict_permissions(KEY_PATH)
+        return key
+    except FileExistsError:
+        try:
+            raw = KEY_PATH.read_bytes()
+            if len(raw) >= 32:
+                return raw[:32]
+        except OSError:
+            pass
     tmp = KEY_PATH.with_suffix(".tmp")
     tmp.write_bytes(key)
     _restrict_permissions(tmp)
@@ -65,10 +82,10 @@ def _get_or_create_master_key() -> bytes:
     return key
 
 
-def _derive_keys(salt: bytes) -> tuple[bytes, bytes]:
+def _derive_keys(salt: bytes, include_node: bool = False) -> tuple[bytes, bytes]:
     master = _get_or_create_master_key()
-    node = str(uuid.getnode()).encode("utf-8")
-    material = hashlib.pbkdf2_hmac("sha256", master + node, salt, 10_000, dklen=64)
+    secret_material = master + (str(uuid.getnode()).encode("utf-8") if include_node else b"")
+    material = hashlib.pbkdf2_hmac("sha256", secret_material, salt, 10_000, dklen=64)
     return material[:32], material[32:]
 
 
@@ -90,7 +107,7 @@ def encrypt_secret(plaintext: str) -> str:
         return plaintext
     salt = secrets.token_bytes(16)
     nonce = secrets.token_bytes(16)
-    enc_key, mac_key = _derive_keys(salt)
+    enc_key, mac_key = _derive_keys(salt, include_node=False)
     data = plaintext.encode("utf-8")
     stream = _keystream(enc_key, nonce, len(data))
     ct = bytes(a ^ b for a, b in zip(data, stream))
@@ -110,12 +127,13 @@ def decrypt_secret(value: str) -> str:
         if len(raw) < 64:
             return ""
         salt, nonce, mac, ct = raw[:16], raw[16:32], raw[32:64], raw[64:]
-        enc_key, mac_key = _derive_keys(salt)
-        expected_mac = hmac.new(mac_key, salt + nonce + ct, hashlib.sha256).digest()
-        if not hmac.compare_digest(mac, expected_mac):
-            return ""
-        stream = _keystream(enc_key, nonce, len(ct))
-        return bytes(a ^ b for a, b in zip(ct, stream)).decode("utf-8")
+        for include_node in (False, True):
+            enc_key, mac_key = _derive_keys(salt, include_node=include_node)
+            expected_mac = hmac.new(mac_key, salt + nonce + ct, hashlib.sha256).digest()
+            if hmac.compare_digest(mac, expected_mac):
+                stream = _keystream(enc_key, nonce, len(ct))
+                return bytes(a ^ b for a, b in zip(ct, stream)).decode("utf-8")
+        return ""
     except Exception:
         return ""
 

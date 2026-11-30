@@ -63,9 +63,15 @@ def start_foreground():
 
 if __name__ == "__main__":
     start_foreground()
-    cfg.load()
+    try:
+        cfg.load()
+    except Exception as e:
+        print(f"Service config load error: {e}")
     service_bridge.start_server()
-    bot_engine.start_all()
+    try:
+        bot_engine.start_all()
+    except Exception as e:
+        print(f"Service bot start error: {e}")
 
     while True:
         time.sleep(30)

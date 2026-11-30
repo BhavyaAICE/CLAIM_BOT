@@ -9,10 +9,11 @@ import json
 import os
 import secrets
 import threading
+import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Optional
+from typing import Callable, Optional
 
 from kivy.utils import platform
 
@@ -24,17 +25,29 @@ BRIDGE_PORT = 50555
 _BASE_URL = f"http://{BRIDGE_HOST}:{BRIDGE_PORT}"
 _TOKEN_PATH = cfg.CONFIG_DIR / ".ipc_token"
 _MAX_BODY_BYTES = 16 * 1024
+_SERVICE_BOOT_GRACE_SEC = 6.0
 
 _server: Optional[ThreadingHTTPServer] = None
 _ipc_token_cache: Optional[str] = None
 _ipc_lock = threading.Lock()
+_service_starter: Optional[Callable[[], None]] = None
+_startup_ts = time.monotonic()
+_remote_ever_connected = False
+_using_fallback = False
+_starter_retried = False
 
 
-def _get_ipc_token() -> str:
+def set_service_starter(fn: Optional[Callable[[], None]]):
+    """Register callback to (re)start the Android foreground service."""
+    global _service_starter
+    _service_starter = fn
+
+
+def _get_ipc_token(force_reload: bool = False) -> str:
     """Return shared app-local 32-byte hex secret used to authenticate localhost IPC."""
     global _ipc_token_cache
     with _ipc_lock:
-        if _ipc_token_cache:
+        if _ipc_token_cache and not force_reload:
             return _ipc_token_cache
         cfg.CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         if _TOKEN_PATH.exists():
@@ -46,6 +59,23 @@ def _get_ipc_token() -> str:
             except OSError:
                 pass
         token = secrets.token_hex(32)
+        try:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+            fd = os.open(str(_TOKEN_PATH), flags, 0o600)
+            try:
+                os.write(fd, token.encode("utf-8"))
+            finally:
+                os.close(fd)
+            _ipc_token_cache = token
+            return token
+        except FileExistsError:
+            try:
+                val = _TOKEN_PATH.read_text(encoding="utf-8").strip()
+                if len(val) >= 32:
+                    _ipc_token_cache = val
+                    return val
+            except OSError:
+                pass
         tmp = _TOKEN_PATH.with_suffix(".tmp")
         tmp.write_text(token, encoding="utf-8")
         try:
@@ -64,8 +94,8 @@ def _get_ipc_token() -> str:
 
 
 def is_remote_mode() -> bool:
-    """True on Android UI process where the bot lives in the foreground service."""
-    return platform == "android"
+    """True on Android UI process unless in-process fallback is active."""
+    return platform == "android" and not _using_fallback
 
 
 def build_local_snapshot() -> dict:
@@ -126,9 +156,14 @@ class _BridgeHandler(BaseHTTPRequestHandler):
         return  # Keep console clean
 
     def _is_authorized(self) -> bool:
-        expected = _get_ipc_token()
         provided = self.headers.get("X-Bridge-Token", "")
-        return bool(provided) and hmac.compare_digest(provided, expected)
+        if not provided:
+            return False
+        expected = _get_ipc_token()
+        if hmac.compare_digest(provided, expected):
+            return True
+        expected = _get_ipc_token(force_reload=True)
+        return hmac.compare_digest(provided, expected)
 
     def _send_json(self, code: int, data: dict):
         body = json.dumps(data).encode("utf-8")
@@ -190,42 +225,76 @@ def start_server():
 # ── Client API (used by main.py on both Desktop and Android) ─────────────────
 
 def _remote_get(path: str) -> Optional[dict]:
-    try:
-        req = urllib.request.Request(
-            f"{_BASE_URL}{path}",
-            headers={"X-Bridge-Token": _get_ipc_token()},
-            method="GET",
-        )
-        with urllib.request.urlopen(req, timeout=1.5) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except Exception:
-        return None
+    for reload_tok in (False, True):
+        try:
+            req = urllib.request.Request(
+                f"{_BASE_URL}{path}",
+                headers={"X-Bridge-Token": _get_ipc_token(force_reload=reload_tok)},
+                method="GET",
+            )
+            with urllib.request.urlopen(req, timeout=1.5) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as err:
+            if err.code == 401 and not reload_tok:
+                continue
+            return None
+        except Exception:
+            return None
+    return None
 
 
 def _remote_post(path: str, payload: dict) -> bool:
-    try:
-        data = json.dumps(payload).encode("utf-8")
-        req = urllib.request.Request(
-            f"{_BASE_URL}{path}",
-            data=data,
-            headers={
-                "Content-Type": "application/json",
-                "X-Bridge-Token": _get_ipc_token(),
-            },
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=2.0):
-            return True
-    except Exception:
-        return False
+    data = json.dumps(payload).encode("utf-8")
+    for reload_tok in (False, True):
+        try:
+            req = urllib.request.Request(
+                f"{_BASE_URL}{path}",
+                data=data,
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Bridge-Token": _get_ipc_token(force_reload=reload_tok),
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=2.0):
+                return True
+        except urllib.error.HTTPError as err:
+            if err.code == 401 and not reload_tok:
+                continue
+            return False
+        except Exception:
+            return False
+    return False
+
+
+def _try_recover_service():
+    global _starter_retried
+    if not _starter_retried and _service_starter is not None:
+        _starter_retried = True
+        try:
+            _service_starter()
+        except Exception:
+            pass
 
 
 def get_snapshot() -> dict:
-    if is_remote_mode():
+    global _remote_ever_connected, _using_fallback
+    if platform == "android":
         data = _remote_get("/status")
         if data and "runners" in data:
+            _remote_ever_connected = True
+            if _using_fallback:
+                _using_fallback = False
+                bot_engine.stop_all()
             cfg.load()
             return data
+
+        _try_recover_service()
+
+        if _using_fallback or (not _remote_ever_connected and (time.monotonic() - _startup_ts) > _SERVICE_BOOT_GRACE_SEC):
+            _using_fallback = True
+            return build_local_snapshot()
+
         accounts = cfg.get_accounts()
         return {
             "runners": [
@@ -248,50 +317,55 @@ def get_snapshot() -> dict:
     return build_local_snapshot()
 
 
+def _dispatch_action(payload: dict, local_fn: Callable[[], None]):
+    global _remote_ever_connected, _using_fallback
+    if platform == "android":
+        if _remote_post("/action", payload):
+            _remote_ever_connected = True
+            if _using_fallback:
+                _using_fallback = False
+                bot_engine.stop_all()
+            return
+        _try_recover_service()
+        _using_fallback = True
+    local_fn()
+
+
 def start_account(account_id: str):
-    if is_remote_mode():
-        _remote_post("/action", {"action": "start_account", "account_id": account_id})
-    else:
+    def _local():
+        cfg.load()
         bot_engine.start_account(account_id)
+    _dispatch_action({"action": "start_account", "account_id": account_id}, _local)
 
 
 def stop_account(account_id: str):
-    if is_remote_mode():
-        _remote_post("/action", {"action": "stop_account", "account_id": account_id})
-    else:
-        bot_engine.stop_account(account_id)
+    _dispatch_action({"action": "stop_account", "account_id": account_id}, lambda: bot_engine.stop_account(account_id))
 
 
 def remove_account(account_id: str):
-    if is_remote_mode():
-        _remote_post("/action", {"action": "remove_account", "account_id": account_id})
-    else:
-        bot_engine.remove_runner(account_id)
+    _dispatch_action({"action": "remove_account", "account_id": account_id}, lambda: bot_engine.remove_runner(account_id))
 
 
 def start_all():
-    if is_remote_mode():
-        _remote_post("/action", {"action": "start_all"})
-    else:
+    def _local():
+        cfg.load()
         bot_engine.start_all()
+    _dispatch_action({"action": "start_all"}, _local)
 
 
 def stop_all():
-    if is_remote_mode():
-        _remote_post("/action", {"action": "stop_all"})
-    else:
-        bot_engine.stop_all()
+    _dispatch_action({"action": "stop_all"}, bot_engine.stop_all)
 
 
 def reload_config():
-    if is_remote_mode():
-        _remote_post("/action", {"action": "reload_config"})
-    else:
+    def _local():
+        cfg.load()
         bot_engine.sync_runners_with_config()
+    _dispatch_action({"action": "reload_config"}, _local)
 
 
 def test_notification():
-    if is_remote_mode():
-        _remote_post("/action", {"action": "test_notification"})
-    else:
+    def _local():
+        cfg.load()
         notifier.send_test_notification(clients=bot_engine.get_connected_clients())
+    _dispatch_action({"action": "test_notification"}, _local)
