@@ -1,19 +1,25 @@
 """
-Lightweight pure-Python Discord User Gateway + REST client using aiohttp.
-Replaces discord.py-self so the app compiles cleanly on Android (Buildozer)
-without C-extension dependencies like curl_cffi.
+Lightweight pure-Python Discord User Gateway + REST client using Python stdlib
+(asyncio + ssl + urllib) and certifi. Zero C-extension dependencies so
+Buildozer compiles cleanly on any Python version for Android.
 """
 
 import asyncio
 import base64
+import hashlib
+import http.client
 import json
 import logging
+import os
 import random
 import ssl
+import struct
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from typing import Any, Callable, Coroutine, Optional
 
-import aiohttp
 import certifi
 
 log = logging.getLogger("discord-lite")
@@ -22,6 +28,7 @@ log.setLevel(logging.WARNING)
 API_BASE = "https://discord.com/api/v9"
 GATEWAY_URL = "wss://gateway.discord.gg/?v=9&encoding=json"
 DISCORD_EPOCH_MS = 1420070400000
+_WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 _USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -77,6 +84,246 @@ class LoginError(Exception):
     """Raised when Discord rejects the token (4004 / 401)."""
 
 
+def _mask_bytes(data: bytes, mask: bytes) -> bytes:
+    """XOR-mask or unmask a WebSocket frame payload with a 4-byte key."""
+    if not data:
+        return b""
+    m0, m1, m2, m3 = mask[0], mask[1], mask[2], mask[3]
+    out = bytearray(len(data))
+    out[0::4] = (b ^ m0 for b in data[0::4])
+    out[1::4] = (b ^ m1 for b in data[1::4])
+    out[2::4] = (b ^ m2 for b in data[2::4])
+    out[3::4] = (b ^ m3 for b in data[3::4])
+    return bytes(out)
+
+
+class _StdlibWebSocket:
+    """Minimal async RFC 6455 WebSocket client backed purely by asyncio streams."""
+
+    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        self._reader = reader
+        self._writer = writer
+        self._send_lock = asyncio.Lock()
+        self.closed = False
+        self.close_code: Optional[int] = None
+
+    @classmethod
+    async def connect(
+        cls,
+        url: str,
+        ssl_ctx: ssl.SSLContext,
+        timeout: float = 15.0,
+    ) -> "_StdlibWebSocket":
+        parsed = urllib.parse.urlsplit(url)
+        use_tls = parsed.scheme == "wss"
+        host = parsed.hostname
+        if not host:
+            raise ValueError(f"Invalid WebSocket URL: {url}")
+        port = parsed.port or (443 if use_tls else 80)
+        default_port = 443 if use_tls else 80
+        host_header = host if port == default_port else f"{host}:{port}"
+        target = parsed.path or "/"
+        if parsed.query:
+            target = f"{target}?{parsed.query}"
+
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(
+                host,
+                port,
+                ssl=(ssl_ctx if use_tls else None),
+                limit=4 * 1024 * 1024,
+            ),
+            timeout=timeout,
+        )
+
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        expected_accept = base64.b64encode(
+            hashlib.sha1((key + _WS_GUID).encode("ascii")).digest()
+        ).decode("ascii")
+
+        req = (
+            f"GET {target} HTTP/1.1\r\n"
+            f"Host: {host_header}\r\n"
+            f"Upgrade: websocket\r\n"
+            f"Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            f"Sec-WebSocket-Version: 13\r\n"
+            f"Origin: https://discord.com\r\n"
+            f"User-Agent: {_USER_AGENT}\r\n"
+            f"\r\n"
+        ).encode("ascii")
+
+        try:
+            writer.write(req)
+            await asyncio.wait_for(writer.drain(), timeout=timeout)
+            raw_head = await asyncio.wait_for(
+                reader.readuntil(b"\r\n\r\n"),
+                timeout=timeout,
+            )
+            header_lines = raw_head.decode("latin-1").split("\r\n")
+            status_line = header_lines[0] if header_lines else ""
+            if " 101 " not in status_line:
+                raise OSError(f"WebSocket upgrade rejected: {status_line}")
+
+            resp_headers: dict[str, str] = {}
+            for line in header_lines[1:]:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    resp_headers[k.strip().lower()] = v.strip()
+
+            if resp_headers.get("sec-websocket-accept") != expected_accept:
+                raise OSError("WebSocket Sec-WebSocket-Accept mismatch")
+        except Exception:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+            raise
+
+        return cls(reader, writer)
+
+    async def _send_frame(self, opcode: int, data: bytes = b""):
+        if self.closed:
+            raise ConnectionResetError("WebSocket is closed")
+        mask = os.urandom(4)
+        n = len(data)
+        first = 0x80 | (opcode & 0x0F)
+        if n < 126:
+            head = bytes([first, 0x80 | n])
+        elif n < 65536:
+            head = struct.pack("!BBH", first, 0x80 | 126, n)
+        else:
+            head = struct.pack("!BBQ", first, 0x80 | 127, n)
+        frame = head + mask + _mask_bytes(data, mask)
+        async with self._send_lock:
+            if self.closed:
+                raise ConnectionResetError("WebSocket is closed")
+            self._writer.write(frame)
+            await self._writer.drain()
+
+    async def send_json(self, obj: Any):
+        payload = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+        await self._send_frame(0x1, payload)
+
+    async def close(self, code: int = 1000):
+        if not self.closed:
+            try:
+                await self._send_frame(0x8, struct.pack("!H", code))
+            except Exception:
+                pass
+            self.closed = True
+        try:
+            self._writer.close()
+            await self._writer.wait_closed()
+        except Exception:
+            pass
+
+    async def recv_text(self) -> Optional[str]:
+        """Read the next complete text frame (handling fragments and control frames)."""
+        frag_opcode: Optional[int] = None
+        frag_chunks: list[bytes] = []
+
+        while not self.closed:
+            try:
+                b1, b2 = await self._reader.readexactly(2)
+                fin = bool(b1 & 0x80)
+                opcode = b1 & 0x0F
+                masked = bool(b2 & 0x80)
+                length = b2 & 0x7F
+                if length == 126:
+                    (length,) = struct.unpack("!H", await self._reader.readexactly(2))
+                elif length == 127:
+                    (length,) = struct.unpack("!Q", await self._reader.readexactly(8))
+                mask_key = await self._reader.readexactly(4) if masked else b""
+                payload = await self._reader.readexactly(length) if length else b""
+            except (asyncio.IncompleteReadError, EOFError, ConnectionError, OSError):
+                self.closed = True
+                return None
+
+            if masked and payload:
+                payload = _mask_bytes(payload, mask_key)
+
+            # Control frames (may arrive between fragments)
+            if opcode == 0x8:
+                if len(payload) >= 2:
+                    (self.close_code,) = struct.unpack("!H", payload[:2])
+                if not self.closed:
+                    try:
+                        await self._send_frame(0x8, payload[:2])
+                    except Exception:
+                        pass
+                self.closed = True
+                try:
+                    self._writer.close()
+                except Exception:
+                    pass
+                return None
+            if opcode == 0x9:  # Ping
+                try:
+                    await self._send_frame(0xA, payload)
+                except Exception:
+                    self.closed = True
+                    return None
+                continue
+            if opcode == 0xA:  # Pong
+                continue
+
+            if opcode in (0x1, 0x2):
+                frag_opcode = opcode
+                frag_chunks = [payload]
+            elif opcode == 0x0:
+                if frag_opcode is None:
+                    continue
+                frag_chunks.append(payload)
+            else:
+                continue
+
+            if fin:
+                full = b"".join(frag_chunks)
+                cur_op = frag_opcode
+                frag_opcode = None
+                frag_chunks = []
+                if cur_op == 0x1:
+                    return full.decode("utf-8", errors="replace")
+
+        return None
+
+
+def _http_json_sync(
+    method: str,
+    url: str,
+    headers: dict[str, str],
+    json_body: Any,
+    ssl_ctx: ssl.SSLContext,
+    timeout: float = 12.0,
+) -> tuple[int, Any]:
+    """Perform a synchronous JSON HTTPS request using urllib (run in worker thread)."""
+    data_bytes = (
+        json.dumps(json_body, separators=(",", ":")).encode("utf-8")
+        if json_body is not None
+        else None
+    )
+    req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx) as resp:
+            status = getattr(resp, "status", 200)
+            if status == 204:
+                return 204, None
+            raw = resp.read()
+    except urllib.error.HTTPError as err:
+        status = err.code
+        raw = err.read() if err.fp else b""
+
+    if status == 204 or not raw:
+        return status, None
+    text = raw.decode("utf-8", errors="replace")
+    try:
+        return status, json.loads(text)
+    except json.JSONDecodeError:
+        return status, text
+
+
 class DiscordLiteClient:
     """Minimal async Discord Gateway + REST client for user tokens."""
 
@@ -91,8 +338,7 @@ class DiscordLiteClient:
 
         self._seq: Optional[int] = None
         self._closed = False
-        self._session: Optional[aiohttp.ClientSession] = None
-        self._ws: Optional[aiohttp.ClientWebSocketResponse] = None
+        self._ws: Optional[_StdlibWebSocket] = None
         self._hb_task: Optional[asyncio.Task] = None
         self._ssl_ctx = ssl.create_default_context(cafile=certifi.where())
 
@@ -124,39 +370,35 @@ class DiscordLiteClient:
     # ── REST API ─────────────────────────────────────────────────────────
 
     async def _request(self, method: str, path: str, json_body: Any = None) -> tuple[int, Any]:
-        if not self._session or self._session.closed:
+        if self._closed:
             return 0, None
         url = f"{API_BASE}{path}"
         for attempt in range(3):
             try:
-                async with self._session.request(
+                status, body = await asyncio.to_thread(
+                    _http_json_sync,
                     method,
                     url,
-                    headers=self._headers(),
-                    json=json_body,
-                    ssl=self._ssl_ctx,
-                    timeout=aiohttp.ClientTimeout(total=12),
-                ) as resp:
-                    if resp.status == 401:
-                        raise LoginError("Unauthorized (token invalid or revoked)")
-                    if resp.status == 429:
+                    self._headers(),
+                    json_body,
+                    self._ssl_ctx,
+                    12.0,
+                )
+                if status == 401:
+                    raise LoginError("Unauthorized (token invalid or revoked)")
+                if status == 429:
+                    retry_after = 1.0
+                    if isinstance(body, dict):
                         try:
-                            data = await resp.json()
-                            retry_after = float(data.get("retry_after", 1.0))
+                            retry_after = float(body.get("retry_after", 1.0))
                         except Exception:
                             retry_after = 1.0
-                        await asyncio.sleep(min(max(retry_after, 0.2), 5.0))
-                        continue
-                    if resp.status == 204:
-                        return 204, None
-                    try:
-                        body = await resp.json()
-                    except Exception:
-                        body = await resp.text()
-                    return resp.status, body
+                    await asyncio.sleep(min(max(retry_after, 0.2), 5.0))
+                    continue
+                return status, body
             except LoginError:
                 raise
-            except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as e:
+            except (urllib.error.URLError, http.client.HTTPException, asyncio.TimeoutError, OSError) as e:
                 if attempt == 2:
                     log.warning(f"REST {method} {path} failed: {type(e).__name__}")
                     return 0, None
@@ -241,45 +483,40 @@ class DiscordLiteClient:
 
     async def start(self):
         self._closed = False
-        connector = aiohttp.TCPConnector(ssl=self._ssl_ctx)
-        async with aiohttp.ClientSession(connector=connector) as session:
-            self._session = session
-            backoff = 1.0
-            while not self._closed:
-                url = self.resume_gateway_url if str(self.resume_gateway_url).startswith("wss://") else GATEWAY_URL
-                if "encoding=" not in url:
-                    sep = "&" if "?" in url else "?"
-                    url = f"{url}{sep}v=9&encoding=json"
-                try:
-                    async with session.ws_connect(
-                        url,
-                        max_msg_size=0,  # READY can exceed 4MB on large accounts
-                        heartbeat=None,
-                        ssl=self._ssl_ctx,
-                        timeout=15.0,
-                    ) as ws:
-                        self._ws = ws
-                        backoff = 1.0
-                        await self._emit("connect")
-                        await self._ws_loop(ws)
-                except LoginError:
-                    raise
-                except asyncio.CancelledError:
-                    break
-                except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as e:
-                    log.warning(f"Gateway network error: {type(e).__name__}")
-                    await self._emit("network_error", f"Network error ({type(e).__name__}) — retrying")
-                except Exception as e:
-                    log.warning(f"Gateway loop exception: {type(e).__name__}")
-                    await self._emit("network_error", f"Connection error — retrying")
-
+        backoff = 1.0
+        while not self._closed:
+            url = self.resume_gateway_url if str(self.resume_gateway_url).startswith("wss://") else GATEWAY_URL
+            if "encoding=" not in url:
+                sep = "&" if "?" in url else "?"
+                url = f"{url}{sep}v=9&encoding=json"
+            ws: Optional[_StdlibWebSocket] = None
+            try:
+                ws = await _StdlibWebSocket.connect(url, ssl_ctx=self._ssl_ctx, timeout=15.0)
+                self._ws = ws
+                backoff = 1.0
+                await self._emit("connect")
+                await self._ws_loop(ws)
+            except LoginError:
+                raise
+            except asyncio.CancelledError:
+                break
+            except (asyncio.TimeoutError, OSError, ValueError) as e:
+                log.warning(f"Gateway network error: {type(e).__name__}")
+                await self._emit("network_error", f"Network error ({type(e).__name__}) — retrying")
+            except Exception as e:
+                log.warning(f"Gateway loop exception: {type(e).__name__}")
+                await self._emit("network_error", "Connection error — retrying")
+            finally:
                 await self._stop_heartbeat()
+                if ws and not ws.closed:
+                    await ws.close()
                 self._ws = None
-                if self._closed:
-                    break
-                await self._emit("disconnect")
-                await asyncio.sleep(backoff)
-                backoff = min(backoff * 2.0, 20.0)
+
+            if self._closed:
+                break
+            await self._emit("disconnect")
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2.0, 20.0)
 
     async def close(self):
         self._closed = True
@@ -299,7 +536,7 @@ class DiscordLiteClient:
                 pass
         self._hb_task = None
 
-    async def _heartbeat_loop(self, ws: aiohttp.ClientWebSocketResponse, interval_ms: int):
+    async def _heartbeat_loop(self, ws: _StdlibWebSocket, interval_ms: int):
         interval = max(5.0, interval_ms / 1000.0)
         # Initial jitter as recommended by Discord
         await asyncio.sleep(interval * random.uniform(0.1, 0.4))
@@ -310,7 +547,7 @@ class DiscordLiteClient:
                 break
             await asyncio.sleep(interval)
 
-    async def _send_identify(self, ws: aiohttp.ClientWebSocketResponse):
+    async def _send_identify(self, ws: _StdlibWebSocket):
         payload = {
             "op": 2,
             "d": {
@@ -339,7 +576,7 @@ class DiscordLiteClient:
         }
         await ws.send_json(payload)
 
-    async def _send_resume(self, ws: aiohttp.ClientWebSocketResponse):
+    async def _send_resume(self, ws: _StdlibWebSocket):
         await ws.send_json(
             {
                 "op": 6,
@@ -351,22 +588,21 @@ class DiscordLiteClient:
             }
         )
 
-    async def _ws_loop(self, ws: aiohttp.ClientWebSocketResponse):
-        async for msg in ws:
-            if msg.type == aiohttp.WSMsgType.TEXT:
-                try:
-                    packet = json.loads(msg.data)
-                except json.JSONDecodeError:
-                    continue
-                await self._handle_packet(ws, packet)
-            elif msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+    async def _ws_loop(self, ws: _StdlibWebSocket):
+        while not self._closed and not ws.closed:
+            text = await ws.recv_text()
+            if text is None:
                 break
+            try:
+                packet = json.loads(text)
+            except json.JSONDecodeError:
+                continue
+            await self._handle_packet(ws, packet)
 
-        if ws.close_code in (4004, 4010, 4011, 4012, 4013, 4014):
-            if ws.close_code == 4004:
-                raise LoginError("Authentication failed (Invalid token)")
+        if ws.close_code == 4004:
+            raise LoginError("Authentication failed (Invalid token)")
 
-    async def _handle_packet(self, ws: aiohttp.ClientWebSocketResponse, packet: dict):
+    async def _handle_packet(self, ws: _StdlibWebSocket, packet: dict):
         op = packet.get("op")
         seq = packet.get("s")
         if seq is not None:

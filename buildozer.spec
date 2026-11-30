@@ -11,8 +11,8 @@ version = 1.0.0
 # Main entry point
 entrypoint = main.py
 
-# Pure-Python dependencies (no curl_cffi / C-extension blockers)
-requirements = python3,kivy==2.3.0,pillow,aiohttp,certifi,charset-normalizer,idna,multidict,yarl,async-timeout,attrs
+# Pure-Python dependencies (zero extra C-extension packages)
+requirements = python3,kivy,pillow,certifi
 
 # Android settings
 android.permissions = INTERNET,ACCESS_NETWORK_STATE,FOREGROUND_SERVICE,WAKE_LOCK,REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,RECEIVE_BOOT_COMPLETED,POST_NOTIFICATIONS
@@ -29,7 +29,7 @@ orientation = portrait
 fullscreen = 0
 
 # Build settings
-android.arch = arm64-v8a
+android.archs = arm64-v8a
 android.release_artifact = apk
 
 # Logging

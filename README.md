@@ -13,7 +13,7 @@ Repository: https://github.com/BhavyaAICE/CLAIM_BOT
 - **Multi-Account Support**: Add multiple Discord tokens, each identified by `@username` and started/stopped independently.
 - **Per-Account Server Config**: Separate server lists, search bar, and `Auto-Claim ON/OFF` toggle for each token.
 - **Smart Ticket Filtering**: Filter per server by **Channel Prefix**, **Tracked User IDs**, and **Tracked Role IDs**.
-- **Emoji-Safe Instant Claiming**: Pure-Python `aiohttp` Discord Gateway + REST client strips emojis from button text and locks per-channel to prevent double-clicks.
+- **Emoji-Safe Instant Claiming**: Zero-C-extension stdlib (`asyncio`/`ssl`/`urllib`) Discord Gateway + REST client strips emojis from button text and locks per-channel to prevent double-clicks.
 - **Claim Notifications**: In-app Liquid Glass banner, Windows toast / Android heads-up push notifications, alert sound, Discord Webhook embed, and Discord DM (when using a 2nd account).
 - **Security Hardened**: Tokens encrypted locally (`enc:v1:...`), authenticated localhost IPC (`127.0.0.1:50555`), strict HTTPS Discord Webhook validation, and atomic config writes.
 
@@ -130,7 +130,7 @@ CLAIM_BOT/
 ├── app/
 │   ├── assets/icons/*.svg          # 19 vector SVG icons
 │   ├── services/
-│   │   ├── discord_lite.py         # Pure-Python aiohttp Discord Gateway & REST client
+│   │   ├── discord_lite.py         # Pure-Python stdlib Discord Gateway & REST client
 │   │   ├── bot_engine.py           # Multi-account runner, filters, emoji-stripped claimer
 │   │   ├── notifier.py             # OS push (Android/Windows), sound, Webhook, Discord DM
 │   │   └── service_bridge.py       # Authenticated localhost IPC bridge (127.0.0.1:50555)

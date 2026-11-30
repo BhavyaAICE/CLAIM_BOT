@@ -1,6 +1,6 @@
 """
 Discord Self-Bot Engine — Multi-Account Ticket Auto-Claimer
-Uses pure-Python DiscordLiteClient (aiohttp) for clean Android APK builds.
+Uses pure-Python DiscordLiteClient (stdlib asyncio/ssl/urllib) for clean Android APK builds.
 """
 
 import asyncio

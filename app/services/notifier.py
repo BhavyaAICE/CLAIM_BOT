@@ -8,15 +8,18 @@ Supports:
   5. Discord DM to a configured User ID (works when claiming with another account)
 """
 
+import asyncio
+import json
 import logging
 import os
 import ssl
 import subprocess
 import sys
 import threading
+import urllib.error
+import urllib.request
 from typing import Callable, Optional
 
-import aiohttp
 import certifi
 
 from app.utils import config_manager as cfg
@@ -142,6 +145,24 @@ def _send_os_notification(title: str, body: str, sound_enabled: bool):
         _play_sound()
 
 
+def _post_webhook_sync(webhook_url: str, payload: dict) -> int:
+    ssl_ctx = ssl.create_default_context(cafile=certifi.where())
+    req = urllib.request.Request(
+        webhook_url,
+        data=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "User-Agent": "DiscordBot (TicketClaimer, 1.0)",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=8, context=ssl_ctx) as resp:
+            return getattr(resp, "status", 204)
+    except urllib.error.HTTPError as err:
+        return err.code
+
+
 async def send_webhook(webhook_url: str, title: str, description: str, url: str = ""):
     """Post an embedded claim alert to a validated Discord HTTPS Webhook URL."""
     if not webhook_url or not cfg.is_valid_discord_webhook(webhook_url):
@@ -160,13 +181,10 @@ async def send_webhook(webhook_url: str, title: str, description: str, url: str 
         ],
     }
     try:
-        ssl_ctx = ssl.create_default_context(cafile=certifi.where())
-        connector = aiohttp.TCPConnector(ssl=ssl_ctx)
-        async with aiohttp.ClientSession(connector=connector) as session:
-            async with session.post(webhook_url, json=payload, timeout=aiohttp.ClientTimeout(total=8)) as resp:
-                if resp.status >= 400:
-                    log.warning(f"Webhook returned HTTP {resp.status}")
-    except (aiohttp.ClientError, OSError) as e:
+        status = await asyncio.to_thread(_post_webhook_sync, webhook_url, payload)
+        if status >= 400:
+            log.warning(f"Webhook returned HTTP {status}")
+    except (urllib.error.URLError, OSError) as e:
         log.warning(f"Webhook network error: {type(e).__name__}")
     except Exception as e:
         log.warning(f"Webhook failed: {type(e).__name__}")
