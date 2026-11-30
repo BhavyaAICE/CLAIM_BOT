@@ -30,11 +30,13 @@ jobs:
             zlib1g-dev libncurses5-dev libtinfo6 cmake libffi-dev libssl-dev \
             libsdl2-dev libsdl2-image-dev libsdl2-mixer-dev libsdl2-ttf-dev zip unzip
 
-      - name: Cache Buildozer global directory
+      - name: Cache Buildozer directories
         uses: actions/cache@v4
         with:
-          path: .buildozer
-          key: ${{ runner.os }}-buildozer-${{ hashFiles('buildozer.spec') }}
+          path: |
+            .buildozer
+            ~/.buildozer
+          key: ${{ runner.os }}-buildozer-v2-${{ hashFiles('buildozer.spec') }}
 
       - name: Install Buildozer & Cython
         run: pip install buildozer cython==0.29.36
