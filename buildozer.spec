@@ -11,8 +11,8 @@ version = 1.0.0
 # Main entry point
 entrypoint = main.py
 
-# Pure-Python dependencies (zero extra C-extension packages)
-requirements = python3,kivy,pillow,certifi
+# Pure-Python dependencies (pinned where PyPI publishes Android/native wheels)
+requirements = python3,kivy,pillow,certifi,charset_normalizer==2.1.1
 
 # Android settings
 android.permissions = INTERNET,ACCESS_NETWORK_STATE,FOREGROUND_SERVICE,WAKE_LOCK,REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,RECEIVE_BOOT_COMPLETED,POST_NOTIFICATIONS

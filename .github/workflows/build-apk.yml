@@ -40,6 +40,8 @@ jobs:
         run: pip install buildozer cython==0.29.36
 
       - name: Build Debug APK
+        env:
+          VERSION_chardet: "6.0.0.post1"
         run: buildozer -v android debug
 
       - name: Upload APK Artifact
