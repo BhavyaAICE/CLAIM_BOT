@@ -386,7 +386,8 @@ class AccountRunner:
                     return False
 
             min_amount = float(server_cfg.get("min_amount", 0) or 0)
-            if min_amount > 0:
+            max_amount = float(server_cfg.get("max_amount", 0) or 0)
+            if min_amount > 0 or max_amount > 0:
                 amount = _extract_ticket_amount(messages)
                 if amount is None and target_message is not None:
                     try:
@@ -394,9 +395,19 @@ class AccountRunner:
                         amount = _extract_ticket_amount(history)
                     except Exception:
                         pass
-                if amount is None or amount < min_amount:
+                if amount is None:
                     log.info(
-                        f"[{self.display_name()}] Skipped (amount {amount} < {min_amount}): #{channel_name}"
+                        f"[{self.display_name()}] Skipped (amount not found for range {min_amount}-{max_amount}): #{channel_name}"
+                    )
+                    return False
+                if min_amount > 0 and amount < min_amount:
+                    log.info(
+                        f"[{self.display_name()}] Skipped (amount {amount} < min {min_amount}): #{channel_name}"
+                    )
+                    return False
+                if max_amount > 0 and amount > max_amount:
+                    log.info(
+                        f"[{self.display_name()}] Skipped (amount {amount} > max {max_amount}): #{channel_name}"
                     )
                     return False
 

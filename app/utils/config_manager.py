@@ -194,6 +194,7 @@ def _default_server(guild_id: str, name: str = "") -> dict:
         "tracked_users": [],
         "tracked_roles": [],
         "min_amount": 0.0,
+        "max_amount": 0.0,
         "notification_channel_id": 0,
     }
 
@@ -677,33 +678,51 @@ def get_tracked_roles(account_id: str, guild_id: str) -> list:
         )
 
 
-# ── Minimum ticket amount ────────────────────────────────────────────────────
+# ── Ticket amount range (Min - Max) ──────────────────────────────────────────
 
-def get_min_amount(account_id: str, guild_id: str) -> float:
+def get_amount_range(account_id: str, guild_id: str) -> tuple[float, float]:
     with _lock:
-        raw = (
+        srv = (
             _config.get("accounts", {})
             .get(account_id, {})
             .get("servers", {})
             .get(guild_id, {})
-            .get("min_amount", 0.0)
         )
         try:
-            return max(0.0, float(raw or 0.0))
+            mn = max(0.0, float(srv.get("min_amount", 0.0) or 0.0))
         except (TypeError, ValueError):
-            return 0.0
+            mn = 0.0
+        try:
+            mx = max(0.0, float(srv.get("max_amount", 0.0) or 0.0))
+        except (TypeError, ValueError):
+            mx = 0.0
+        return mn, mx
 
 
-def set_min_amount(account_id: str, guild_id: str, amount: float):
+def set_amount_range(account_id: str, guild_id: str, min_amount: float, max_amount: float):
     try:
-        val = max(0.0, min(1_000_000_000.0, float(amount)))
+        mn = max(0.0, min(1_000_000_000.0, float(min_amount)))
     except (TypeError, ValueError):
-        val = 0.0
+        mn = 0.0
+    try:
+        mx = max(0.0, min(1_000_000_000.0, float(max_amount)))
+    except (TypeError, ValueError):
+        mx = 0.0
     with _lock:
         srv = _ensure_server_no_lock(account_id, guild_id)
         if srv is not None:
-            srv["min_amount"] = val
+            srv["min_amount"] = mn
+            srv["max_amount"] = mx
             _save_unlocked()
+
+
+def get_min_amount(account_id: str, guild_id: str) -> float:
+    return get_amount_range(account_id, guild_id)[0]
+
+
+def set_min_amount(account_id: str, guild_id: str, amount: float):
+    _, mx = get_amount_range(account_id, guild_id)
+    set_amount_range(account_id, guild_id, amount, mx)
 
 
 # ── Notification channel ────────────────────────────────────────────────────

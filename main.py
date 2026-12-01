@@ -610,33 +610,35 @@ class TicketClaimerApp(App):
         )
         body.add_widget(prefix_card)
 
-        # Minimum Ticket Amount Card
-        min_amt_card = GlassCard(orientation="vertical", size_hint_y=None, padding=dp(16), spacing=dp(10))
-        min_amt_card.bind(minimum_height=min_amt_card.setter("height"))
-        min_amt_card.add_widget(_section_header("bolt", "Minimum Ticket Amount", "#F59E0B"))
-        min_amt_card.add_widget(
+        # Ticket Amount Range (Min - Max) Card
+        amt_card = GlassCard(orientation="vertical", size_hint_y=None, padding=dp(16), spacing=dp(10))
+        amt_card.bind(minimum_height=amt_card.setter("height"))
+        amt_card.add_widget(_section_header("bolt", "Ticket Amount Range (Min - Max)", "#F59E0B"))
+        amt_card.add_widget(
             _make_label(
-                "Only claim tickets whose deal/exchange amount is >= this value (e.g. 100 skips below $100). Set 0 to claim all.",
+                "Only claim tickets whose deal/exchange amount falls between Min and Max. Leave 0 or empty for no limit.",
                 font_size=12.5,
                 color=(0.64, 0.72, 0.84, 0.92),
             )
         )
-        amt_row = BoxLayout(orientation="horizontal", size_hint_y=None, height=dp(48), spacing=dp(8))
-        self.min_amount_input = GlassInput(hint_text="e.g. 100 (or 0 to disable)", icon_name="bolt")
+        amt_inputs_row = BoxLayout(orientation="horizontal", size_hint_y=None, height=dp(48), spacing=dp(8))
+        self.min_amount_input = GlassInput(hint_text="Min (e.g. 50)", icon_name="bolt")
+        self.max_amount_input = GlassInput(hint_text="Max (e.g. 500)", icon_name="bolt")
+        amt_inputs_row.add_widget(self.min_amount_input)
+        amt_inputs_row.add_widget(self.max_amount_input)
         save_amt_btn = GlassButton(
-            text="Save",
+            text="Save Range",
             icon_name="check",
             variant="prominent",
-            size_hint=(None, None),
-            size=(dp(92), dp(48)),
+            size_hint_y=None,
+            height=dp(44),
         )
-        save_amt_btn.bind(on_release=lambda *_: self.save_server_min_amount())
-        amt_row.add_widget(self.min_amount_input)
-        amt_row.add_widget(save_amt_btn)
-        min_amt_card.add_widget(amt_row)
-        self.min_amount_status = _make_label("", font_size=12, bold=True, color=(0.35, 0.94, 0.62, 1))
-        min_amt_card.add_widget(self.min_amount_status)
-        body.add_widget(min_amt_card)
+        save_amt_btn.bind(on_release=lambda *_: self.save_server_amount_range())
+        amt_card.add_widget(amt_inputs_row)
+        amt_card.add_widget(save_amt_btn)
+        self.amount_range_status = _make_label("", font_size=12, bold=True, color=(0.35, 0.94, 0.62, 1))
+        amt_card.add_widget(self.amount_range_status)
+        body.add_widget(amt_card)
 
         # Tracked Users Card
         users_card, self.user_id_input, self.users_list_detail, self.user_error = self._build_filter_card(
@@ -1084,8 +1086,10 @@ class TicketClaimerApp(App):
         self.notif_channel_input.text = str(ch_id) if ch_id else ""
         self.notif_channel_status.text = ""
         min_amt = float(srv.get("min_amount", 0) or 0)
+        max_amt = float(srv.get("max_amount", 0) or 0)
         self.min_amount_input.text = (str(int(min_amt)) if min_amt.is_integer() else str(min_amt)) if min_amt > 0 else ""
-        self.min_amount_status.text = ""
+        self.max_amount_input.text = (str(int(max_amt)) if max_amt.is_integer() else str(max_amt)) if max_amt > 0 else ""
+        self.amount_range_status.text = ""
         self.prefix_error.text = ""
         self.user_error.text = ""
         self.role_error.text = ""
@@ -1185,33 +1189,49 @@ class TicketClaimerApp(App):
             self._last_servers_key = None
             self._refresh_detail()
 
-    def save_server_min_amount(self):
+    def _parse_amount_input(self, raw_text: str) -> float:
+        cleaned = raw_text.strip().lstrip("$€£₹").replace(",", "")
+        if not cleaned or cleaned == "0":
+            return 0.0
+        val = float(cleaned)
+        if val < 0:
+            raise ValueError
+        return val
+
+    def _fmt_amount(self, val: float) -> str:
+        return str(int(val)) if val.is_integer() else str(val)
+
+    def save_server_amount_range(self):
         if not self._detail_account_id or not self._detail_server_id:
             return
-        raw = self.min_amount_input.text.strip().lstrip("$€£₹").replace(",", "")
-        if not raw or raw == "0":
-            cfg.set_min_amount(self._detail_account_id, self._detail_server_id, 0.0)
-            service_bridge.reload_config()
-            self._last_servers_key = None
-            self.min_amount_input.text = ""
-            self.min_amount_status.color = (0.35, 0.94, 0.62, 1)
-            self.min_amount_status.text = "Minimum amount filter disabled (claims all)."
-            return
         try:
-            val = float(raw)
-            if val < 0:
-                raise ValueError
+            mn = self._parse_amount_input(self.min_amount_input.text)
+            mx = self._parse_amount_input(self.max_amount_input.text)
         except ValueError:
-            self.min_amount_status.color = (0.98, 0.45, 0.50, 1)
-            self.min_amount_status.text = "Enter a valid positive number (e.g. 100 or 50.5)."
+            self.amount_range_status.color = (0.98, 0.45, 0.50, 1)
+            self.amount_range_status.text = "Enter valid positive numbers (e.g. 50 and 500)."
             return
-        cfg.set_min_amount(self._detail_account_id, self._detail_server_id, val)
+
+        if mn > 0 and mx > 0 and mn > mx:
+            self.amount_range_status.color = (0.98, 0.45, 0.50, 1)
+            self.amount_range_status.text = "Min amount cannot be greater than Max amount."
+            return
+
+        cfg.set_amount_range(self._detail_account_id, self._detail_server_id, mn, mx)
         service_bridge.reload_config()
         self._last_servers_key = None
-        fmt = str(int(val)) if val.is_integer() else str(val)
-        self.min_amount_input.text = fmt
-        self.min_amount_status.color = (0.35, 0.94, 0.62, 1)
-        self.min_amount_status.text = f"Saved: only claim tickets >= {fmt}."
+        self.min_amount_input.text = self._fmt_amount(mn) if mn > 0 else ""
+        self.max_amount_input.text = self._fmt_amount(mx) if mx > 0 else ""
+        self.amount_range_status.color = (0.35, 0.94, 0.62, 1)
+
+        if mn == 0 and mx == 0:
+            self.amount_range_status.text = "Amount range disabled (claims all)."
+        elif mn > 0 and mx > 0:
+            self.amount_range_status.text = f"Saved: only claim tickets between {self._fmt_amount(mn)} and {self._fmt_amount(mx)}."
+        elif mn > 0:
+            self.amount_range_status.text = f"Saved: only claim tickets >= {self._fmt_amount(mn)}."
+        else:
+            self.amount_range_status.text = f"Saved: only claim tickets <= {self._fmt_amount(mx)}."
 
     def save_server_notif_channel(self):
         if not self._detail_account_id or not self._detail_server_id:
@@ -1369,6 +1389,7 @@ class TicketClaimerApp(App):
                     len(srv.get("tracked_users", [])),
                     len(srv.get("tracked_roles", [])),
                     float(srv.get("min_amount", 0) or 0),
+                    float(srv.get("max_amount", 0) or 0),
                 )
                 for gid, srv in visible_items
             ),
@@ -1407,14 +1428,18 @@ class TicketClaimerApp(App):
         for gid, srv in visible_items:
             enabled = srv.get("enabled", False)
             min_amt = float(srv.get("min_amount", 0) or 0)
-            min_part = (
-                f"   |   Min: {int(min_amt) if min_amt.is_integer() else min_amt}"
-                if min_amt > 0
-                else ""
-            )
+            max_amt = float(srv.get("max_amount", 0) or 0)
+            if min_amt > 0 and max_amt > 0:
+                amt_part = f"   |   Amt: {self._fmt_amount(min_amt)}-{self._fmt_amount(max_amt)}"
+            elif min_amt > 0:
+                amt_part = f"   |   Min: {self._fmt_amount(min_amt)}"
+            elif max_amt > 0:
+                amt_part = f"   |   Max: {self._fmt_amount(max_amt)}"
+            else:
+                amt_part = ""
             meta_txt = (
                 f"Prefixes: {len(srv.get('prefixes', []))}"
-                f"{min_part}   |   "
+                f"{amt_part}   |   "
                 f"Users: {len(srv.get('tracked_users', []))}   |   "
                 f"Roles: {len(srv.get('tracked_roles', []))}"
             )
