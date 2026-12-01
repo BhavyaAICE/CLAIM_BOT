@@ -23,6 +23,8 @@ from app.services import bot_engine, service_bridge
 from app.utils import config_manager as cfg
 
 _stop_event = threading.Event()
+_shutdown_lock = threading.Lock()
+_shutdown_timer: "threading.Timer | None" = None
 
 
 def start_foreground():
@@ -63,9 +65,37 @@ def start_foreground():
         print(f"Foreground service error: {e}")
 
 
+def cancel_stop_foreground_service():
+    """Cancel a pending shutdown if user tapped Start right after Stop."""
+    global _shutdown_timer
+    with _shutdown_lock:
+        if _shutdown_timer is not None:
+            _shutdown_timer.cancel()
+            _shutdown_timer = None
+    service_bridge.set_server_shutting_down(False)
+    start_foreground()
+
+
 def stop_foreground_service():
-    """Stop Android foreground monitoring cleanly when all tokens are stopped."""
+    """Remove foreground notification at once and stop service after a brief grace window."""
+    global _shutdown_timer
+    try:
+        from jnius import autoclass  # type: ignore
+        PythonService = autoclass("org.kivy.android.PythonService")
+        service = PythonService.mService
+        if service:
+            service.setAutoRestartService(False)
+            service.stopForeground(True)
+    except Exception as e:
+        print(f"Immediate stopForeground error: {e}")
+
     def _shutdown():
+        global _shutdown_timer
+        with _shutdown_lock:
+            _shutdown_timer = None
+        if bot_engine.is_any_running():
+            return
+        service_bridge.set_server_shutting_down(True)
         try:
             service_bridge.stop_server()
         except Exception:
@@ -82,8 +112,11 @@ def stop_foreground_service():
             print(f"Stop foreground service error: {e}")
         _stop_event.set()
 
-    # Delay briefly so the IPC HTTP 200 response reaches the UI cleanly first
-    threading.Timer(0.25, _shutdown).start()
+    with _shutdown_lock:
+        if _shutdown_timer is not None:
+            _shutdown_timer.cancel()
+        _shutdown_timer = threading.Timer(1.5, _shutdown)
+        _shutdown_timer.start()
 
 
 if __name__ == "__main__":
@@ -107,7 +140,7 @@ if __name__ == "__main__":
         sys.exit(0)
 
     start_foreground()
-    service_bridge.set_service_stopper(stop_foreground_service)
+    service_bridge.set_service_lifecycle(cancel_stop_foreground_service, stop_foreground_service)
     service_bridge.start_server()
     try:
         if arg.startswith("start:"):

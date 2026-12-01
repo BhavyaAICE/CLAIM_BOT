@@ -895,6 +895,7 @@ class TicketClaimerApp(App):
             except Exception:
                 pass
         threading.Thread(target=_worker, daemon=True).start()
+        Clock.schedule_once(lambda _dt: self._trigger_snapshot_poll(), 0.15)
 
     # ── Multi-Token Controls ─────────────────────────────────────────────
 
@@ -903,6 +904,7 @@ class TicketClaimerApp(App):
         if currently_running:
             self._run_bridge_async(service_bridge.stop_account, account_id)
         else:
+            self.status_pill.set_status("connecting", "Starting")
             self._run_bridge_async(service_bridge.start_account, account_id)
 
     def toggle_all_bots(self):
@@ -911,6 +913,7 @@ class TicketClaimerApp(App):
         if snap.get("any_running"):
             self._run_bridge_async(service_bridge.stop_all)
         else:
+            self.status_pill.set_status("connecting", "Starting")
             self._run_bridge_async(service_bridge.start_all)
 
     def add_token_account(self):
@@ -1631,10 +1634,7 @@ def request_android_permissions():
         pass
 
 
-def start_android_service(service_arg: str = "start_all"):
-    """Start the Android foreground service only when monitoring is requested."""
-    if platform != "android":
-        return
+def _start_android_service_sync(service_arg: str = "start_all"):
     request_android_permissions()
     try:
         from android import mActivity  # type: ignore
@@ -1650,6 +1650,16 @@ def start_android_service(service_arg: str = "start_all"):
         service.start(mActivity, service_arg or "")
     except Exception as e:
         print(f"Could not start Android service: {e}")
+
+
+def start_android_service(service_arg: str = "start_all"):
+    """Start the Android foreground service on the JVM-attached main thread."""
+    if platform != "android":
+        return
+    if threading.current_thread() is threading.main_thread():
+        _start_android_service_sync(service_arg)
+    else:
+        Clock.schedule_once(lambda _dt: _start_android_service_sync(service_arg), 0)
 
 
 def _install_exception_hooks():

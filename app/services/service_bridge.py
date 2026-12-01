@@ -31,11 +31,16 @@ _server: Optional[ThreadingHTTPServer] = None
 _ipc_token_cache: Optional[str] = None
 _ipc_lock = threading.Lock()
 _service_starter: Optional[Callable[[str], None]] = None
+_service_resumer: Optional[Callable[[], None]] = None
 _service_stopper: Optional[Callable[[], None]] = None
-_startup_ts = time.monotonic()
+_server_shutting_down = False
+_startup_ts = 0.0
 _remote_ever_connected = False
 _using_fallback = False
 _starter_retried = False
+_service_wanted = False
+_pending_start_all = False
+_pending_accounts: set[str] = set()
 
 
 def set_service_starter(fn: Optional[Callable[[str], None]]):
@@ -48,6 +53,18 @@ def set_service_stopper(fn: Optional[Callable[[], None]]):
     """Register callback inside service_ticketbot.py to stop foreground monitoring."""
     global _service_stopper
     _service_stopper = fn
+
+
+def set_service_lifecycle(resumer: Optional[Callable[[], None]], stopper: Optional[Callable[[], None]]):
+    """Register resume/stop callbacks inside service_ticketbot.py."""
+    global _service_resumer, _service_stopper
+    _service_resumer = resumer
+    _service_stopper = stopper
+
+
+def set_server_shutting_down(shutting_down: bool):
+    global _server_shutting_down
+    _server_shutting_down = bool(shutting_down)
 
 
 def _get_ipc_token(force_reload: bool = False) -> str:
@@ -134,6 +151,8 @@ def _handle_action(payload: dict) -> dict:
     aid = str(payload.get("account_id", ""))
 
     if action == "start_account" and aid:
+        if _service_resumer:
+            _service_resumer()
         cfg.load()
         cfg.set_monitoring_active(True)
         bot_engine.start_account(aid)
@@ -151,6 +170,8 @@ def _handle_action(payload: dict) -> dict:
             if _service_stopper:
                 _service_stopper()
     elif action == "start_all":
+        if _service_resumer:
+            _service_resumer()
         cfg.load()
         cfg.set_monitoring_active(True)
         bot_engine.start_all()
@@ -194,6 +215,9 @@ class _BridgeHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        if _server_shutting_down:
+            self._send_json(503, {"error": "shutting down"})
+            return
         if not self._is_authorized():
             self._send_json(401, {"error": "unauthorized"})
             return
@@ -206,6 +230,9 @@ class _BridgeHandler(BaseHTTPRequestHandler):
             self._send_json(404, {"error": "not found"})
 
     def do_POST(self):
+        if _server_shutting_down:
+            self._send_json(503, {"error": "shutting down"})
+            return
         if not self._is_authorized():
             self._send_json(401, {"error": "unauthorized"})
             return
@@ -276,7 +303,7 @@ def _remote_get(path: str) -> Optional[dict]:
     return None
 
 
-def _remote_post(path: str, payload: dict) -> bool:
+def _remote_post(path: str, payload: dict) -> tuple[bool, int]:
     data = json.dumps(payload).encode("utf-8")
     for reload_tok in (False, True):
         try:
@@ -290,14 +317,14 @@ def _remote_post(path: str, payload: dict) -> bool:
                 method="POST",
             )
             with urllib.request.urlopen(req, timeout=0.8):
-                return True
+                return True, 200
         except urllib.error.HTTPError as err:
             if err.code == 401 and not reload_tok:
                 continue
-            return False
+            return False, err.code
         except Exception:
-            return False
-    return False
+            return False, 0
+    return False, 0
 
 
 def _try_recover_service(arg: str = "start_all"):
@@ -310,124 +337,194 @@ def _try_recover_service(arg: str = "start_all"):
             pass
 
 
-def _stopped_snapshot(status_msg: str = "") -> dict:
+def _synthetic_snapshot(status_msg: str = "", starting_accounts: bool = False) -> dict:
     accounts = cfg.get_accounts()
-    return {
-        "runners": [
+    runners = []
+    any_run = False
+    for acc in accounts:
+        aid = acc["id"]
+        is_pending = starting_accounts and (_pending_start_all or aid in _pending_accounts)
+        if is_pending:
+            any_run = True
+        runners.append(
             {
-                "account_id": acc["id"],
-                "display_name": f"@{acc['username']}" if acc.get("username") else f"ID {acc.get('user_id') or acc['id'][:6]}",
+                "account_id": aid,
+                "display_name": f"@{acc['username']}" if acc.get("username") else f"ID {acc.get('user_id') or aid[:6]}",
                 "username": acc.get("username", ""),
                 "user_id": acc.get("user_id", ""),
-                "is_running": False,
+                "is_running": is_pending,
                 "is_connected": False,
                 "guild_count": len(acc.get("servers", {})),
-                "last_error": status_msg,
+                "last_error": status_msg if not is_pending else "",
             }
-            for acc in accounts
-        ],
-        "any_running": False,
+        )
+    return {
+        "runners": runners,
+        "any_running": any_run,
         "total_claimed": bot_engine.state.total_claimed,
         "claims": bot_engine.state.get_claims(),
     }
 
 
+def _sync_local_running_to_service(remote_data: dict):
+    """Ensure local fallback bots are handed over cleanly before stopping local runners."""
+    if not remote_data.get("any_running"):
+        local_running = [r.account_id for r in bot_engine.get_all_runners() if r.is_running]
+        if local_running:
+            for aid in local_running:
+                _remote_post("/action", {"action": "start_account", "account_id": aid})
+        elif _pending_start_all:
+            _remote_post("/action", {"action": "start_all"})
+        elif _pending_accounts:
+            for aid in list(_pending_accounts):
+                _remote_post("/action", {"action": "start_account", "account_id": aid})
+    bot_engine.stop_all()
+
+
+def _start_pending_local():
+    cfg.load_if_changed()
+    if _pending_start_all:
+        bot_engine.start_all()
+    else:
+        for aid in list(_pending_accounts):
+            bot_engine.start_account(aid)
+
+
 def get_snapshot() -> dict:
     global _remote_ever_connected, _using_fallback
     if platform == "android":
-        cfg.load_if_changed()
-        if not cfg.get_monitoring_active():
-            if _using_fallback:
-                _using_fallback = False
-                bot_engine.stop_all()
-            return _stopped_snapshot("")
-
         data = _remote_get("/status")
         if data and "runners" in data:
             _remote_ever_connected = True
             if _using_fallback:
+                _sync_local_running_to_service(data)
                 _using_fallback = False
-                bot_engine.stop_all()
+                refreshed = _remote_get("/status")
+                if refreshed and "runners" in refreshed:
+                    data = refreshed
             cfg.load_if_changed()
             return data
 
-        accounts = cfg.get_accounts()
-        if not accounts:
-            return _stopped_snapshot("")
-
-        _try_recover_service("start_all")
-
-        if _using_fallback or (not _remote_ever_connected and (time.monotonic() - _startup_ts) > _SERVICE_BOOT_GRACE_SEC):
-            _using_fallback = True
+        if _using_fallback:
             return build_local_snapshot()
 
-        return _stopped_snapshot("Background service starting...")
+        cfg.load_if_changed()
+        if not _service_wanted and not cfg.get_monitoring_active():
+            return _synthetic_snapshot("")
+
+        accounts = cfg.get_accounts()
+        if not accounts:
+            return _synthetic_snapshot("")
+
+        start_arg = "start_all" if (_pending_start_all or not _pending_accounts) else f"start:{next(iter(_pending_accounts))}"
+        _try_recover_service(start_arg)
+
+        if _startup_ts > 0 and (time.monotonic() - _startup_ts) > _SERVICE_BOOT_GRACE_SEC:
+            _using_fallback = True
+            _start_pending_local()
+            return build_local_snapshot()
+
+        return _synthetic_snapshot("Starting background service...", starting_accounts=True)
     return build_local_snapshot()
 
 
-def _dispatch_action(payload: dict, local_fn: Callable[[], None], start_service_arg: str = ""):
-    global _remote_ever_connected, _using_fallback, _startup_ts, _starter_retried
-    if platform == "android":
-        if _remote_post("/action", payload):
+def _dispatch_start(payload: dict, start_service_arg: str, local_fn: Callable[[], None]):
+    global _remote_ever_connected, _using_fallback, _startup_ts, _starter_retried, _service_wanted
+    if platform != "android":
+        local_fn()
+        return
+
+    _service_wanted = True
+    _startup_ts = time.monotonic()
+    _starter_retried = False
+    cfg.set_monitoring_active(True)
+
+    ok, code = _remote_post("/action", payload)
+    if ok:
+        _remote_ever_connected = True
+        if _using_fallback:
+            _using_fallback = False
+            bot_engine.stop_all()
+        return
+
+    if code == 503:
+        time.sleep(0.35)
+
+    _try_recover_service(start_service_arg)
+
+    # Wait briefly off the UI thread for ServiceTicketbot to come up and accept the command
+    for _ in range(12):
+        if not _service_wanted:
+            return
+        time.sleep(0.25)
+        ok, _ = _remote_post("/action", payload)
+        if ok:
             _remote_ever_connected = True
             if _using_fallback:
                 _using_fallback = False
                 bot_engine.stop_all()
             return
-        if start_service_arg:
-            _startup_ts = time.monotonic()
-            _starter_retried = False
-            _remote_ever_connected = False
-            _try_recover_service(start_service_arg)
-            return
-        if _using_fallback:
-            local_fn()
-            return
-    else:
+
+    if _service_wanted:
+        _using_fallback = True
         local_fn()
 
 
 def start_account(account_id: str):
-    cfg.set_monitoring_active(True)
+    _pending_accounts.add(account_id)
     def _local():
         cfg.load_if_changed()
         bot_engine.start_account(account_id)
-    _dispatch_action({"action": "start_account", "account_id": account_id}, _local, start_service_arg=f"start:{account_id}")
+    _dispatch_start({"action": "start_account", "account_id": account_id}, f"start:{account_id}", _local)
 
 
 def stop_account(account_id: str):
-    global _using_fallback
+    global _using_fallback, _service_wanted, _pending_start_all
+    _pending_accounts.discard(account_id)
+    _pending_start_all = False
     if platform == "android":
         bot_engine.stop_account(account_id)
-        if _remote_post("/action", {"action": "stop_account", "account_id": account_id}):
+        ok, _ = _remote_post("/action", {"action": "stop_account", "account_id": account_id})
+        if ok:
             data = _remote_get("/status")
             if data and not data.get("any_running"):
-                cfg.set_monitoring_active(False)
+                _service_wanted = False
                 _using_fallback = False
+                cfg.set_monitoring_active(False)
         elif not bot_engine.is_any_running():
-            cfg.set_monitoring_active(False)
+            _service_wanted = False
             _using_fallback = False
+            cfg.set_monitoring_active(False)
     else:
         bot_engine.stop_account(account_id)
 
 
 def remove_account(account_id: str):
-    _dispatch_action({"action": "remove_account", "account_id": account_id}, lambda: bot_engine.remove_runner(account_id))
+    _pending_accounts.discard(account_id)
+    if platform == "android":
+        bot_engine.remove_runner(account_id)
+        _remote_post("/action", {"action": "remove_account", "account_id": account_id})
+    else:
+        bot_engine.remove_runner(account_id)
 
 
 def start_all():
-    cfg.set_monitoring_active(True)
+    global _pending_start_all
+    _pending_start_all = True
     def _local():
         cfg.load_if_changed()
         bot_engine.start_all()
-    _dispatch_action({"action": "start_all"}, _local, start_service_arg="start_all")
+    _dispatch_start({"action": "start_all"}, "start_all", _local)
 
 
 def stop_all():
-    global _using_fallback, _starter_retried
-    cfg.set_monitoring_active(False)
+    global _using_fallback, _starter_retried, _service_wanted, _pending_start_all
+    _service_wanted = False
+    _pending_start_all = False
+    _pending_accounts.clear()
     _using_fallback = False
     _starter_retried = False
+    cfg.set_monitoring_active(False)
     bot_engine.stop_all()
     if platform == "android":
         _remote_post("/action", {"action": "stop_all"})
@@ -438,7 +535,8 @@ def reload_config():
         cfg.load_if_changed()
         bot_engine.sync_runners_with_config()
     if platform == "android":
-        if not _remote_post("/action", {"action": "reload_config"}):
+        ok, _ = _remote_post("/action", {"action": "reload_config"})
+        if not ok:
             _local()
     else:
         _local()
@@ -449,7 +547,8 @@ def test_notification():
         cfg.load_if_changed()
         notifier.send_test_notification(clients=bot_engine.get_connected_clients())
     if platform == "android":
-        if not _remote_post("/action", {"action": "test_notification"}):
+        ok, _ = _remote_post("/action", {"action": "test_notification"})
+        if not ok:
             _local()
     else:
         _local()

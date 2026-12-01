@@ -165,7 +165,7 @@ def _default_config() -> dict:
         "accounts": {},
         "claim_keywords": ["claim"],
         "auto_claim_delay": 0.3,
-        "monitoring_active": True,
+        "monitoring_active": False,
         "notifications": {
             "push_enabled": True,
             "sound_enabled": True,
@@ -330,7 +330,7 @@ def set_claim_keywords(keywords: list[str]):
 
 def get_monitoring_active() -> bool:
     with _lock:
-        return bool(_config.get("monitoring_active", True))
+        return bool(_config.get("monitoring_active", False))
 
 
 def set_monitoring_active(active: bool):
