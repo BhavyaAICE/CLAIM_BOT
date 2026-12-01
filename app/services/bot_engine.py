@@ -138,6 +138,144 @@ def _matches_tracked_role(opener_roles: list[str], tracked_roles: list) -> bool:
     return False
 
 
+_AMOUNT_FIELD_KEYWORDS = (
+    "amount",
+    "how much",
+    "deal value",
+    "worth",
+    "price",
+    "budget",
+    "total",
+    "worth",
+    "exchange",
+    "deposit",
+    "withdraw",
+    "value",
+    "deal",
+    "sum",
+)
+
+_SKIP_FIELD_KEYWORDS = (
+    "currency",
+    "crypto",
+    "payment app",
+    "network",
+    "chain",
+    "method",
+    "ticket id",
+    "wallet",
+    "address",
+)
+
+_RATE_OR_SKIP_RE = re.compile(
+    r"(?:^|\b)(?:below|above|under|over|rate|rates|fee|fees|ticket\s*id|per\s*\$)\b|/\s*(?:\$|usd|usdt|inr|rs)",
+    re.IGNORECASE,
+)
+
+_MONEY_NUM_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:[$€£₹]\s*)?(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d{1,4}))?\s*([kKmM])?(?:\s*(?:[$€£₹]|usd[tc]?|inr|rs))?(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+
+
+def _parse_money_value(text: str) -> Optional[float]:
+    """Extract a realistic numeric ticket amount from text, ignoring snowflakes and rate notations."""
+    if not text:
+        return None
+    cleaned = re.sub(r"<[@#&!]\d+>", " ", str(text))
+    for line in cleaned.splitlines():
+        s = line.strip().strip("`*")
+        if not s or _RATE_OR_SKIP_RE.search(s):
+            continue
+        for m in _MONEY_NUM_RE.finditer(s):
+            whole = m.group(1).replace(",", "")
+            if len(whole) >= 11:
+                continue  # Ignore Discord snowflakes / Ticket IDs
+            frac = m.group(2) or ""
+            suffix = (m.group(3) or "").lower()
+            try:
+                val = float(f"{whole}.{frac}" if frac else whole)
+            except ValueError:
+                continue
+            if suffix == "k":
+                val *= 1000.0
+            elif suffix == "m":
+                val *= 1_000_000.0
+            if val > 0:
+                return val
+    return None
+
+
+def _extract_ticket_amount(messages: list[dict]) -> Optional[float]:
+    """Extract the ticket deal amount from embed fields (preferred) or message text."""
+    # Priority 1: Embed fields whose name asks for amount / how much / value
+    for msg in messages:
+        for emb in msg.get("embeds", []) or []:
+            if not isinstance(emb, dict):
+                continue
+            fields = emb.get("fields", []) or []
+            for fld in fields:
+                fname = strip_emoji(str(fld.get("name", ""))).lower()
+                if any(sk in fname for sk in _SKIP_FIELD_KEYWORDS):
+                    continue
+                if any(kw in fname for kw in _AMOUNT_FIELD_KEYWORDS):
+                    val = _parse_money_value(str(fld.get("value", "")))
+                    if val is not None:
+                        return val
+
+    # Priority 2: Lines in embed description or message content mentioning amount keywords
+    for msg in messages:
+        chunks = [str(msg.get("content", ""))]
+        for emb in msg.get("embeds", []) or []:
+            if not isinstance(emb, dict):
+                continue
+            chunks.append(str(emb.get("description", "")))
+            for fld in emb.get("fields", []) or []:
+                chunks.append(f"{fld.get('name', '')} {fld.get('value', '')}")
+
+        for chunk in chunks:
+            lines = chunk.splitlines()
+            for idx, line in enumerate(lines):
+                low = strip_emoji(line).lower()
+                if _RATE_OR_SKIP_RE.search(low):
+                    continue
+                if any(kw in low for kw in ("amount", "how much", "deal", "worth", "price", "total", "value")):
+                    val = _parse_money_value(line)
+                    if val is None and idx + 1 < len(lines):
+                        val = _parse_money_value(lines[idx + 1])
+                    if val is not None:
+                        return val
+
+    # Priority 3: Standalone currency-prefixed/suffixed value (e.g. "$200") excluding rate lines
+    currency_re = re.compile(r"(?:[$€£₹]\s*(\d+(?:,\d{3})*(?:\.\d+)?)\s*([kKmM])?)|((\d+(?:,\d{3})*(?:\.\d+)?)\s*([kKmM])?\s*(?:\$|usd[tc]?|inr))", re.IGNORECASE)
+    for msg in messages:
+        texts = [str(msg.get("content", ""))]
+        for emb in msg.get("embeds", []) or []:
+            if isinstance(emb, dict):
+                texts.append(str(emb.get("description", "")))
+                for fld in emb.get("fields", []) or []:
+                    texts.append(str(fld.get("value", "")))
+        for txt in texts:
+            for line in txt.splitlines():
+                if _RATE_OR_SKIP_RE.search(line):
+                    continue
+                m = currency_re.search(line)
+                if m:
+                    num = (m.group(1) or m.group(3)).replace(",", "")
+                    suf = (m.group(2) or m.group(4) or "").lower()
+                    try:
+                        val = float(num)
+                        if suf == "k":
+                            val *= 1000.0
+                        elif suf == "m":
+                            val *= 1_000_000.0
+                        if val > 0:
+                            return val
+                    except ValueError:
+                        pass
+    return None
+
+
 def _is_claim_button(button: dict) -> bool:
     if button.get("disabled", False):
         return False
@@ -245,6 +383,21 @@ class AccountRunner:
                     return False
                 except Exception as e:
                     log.error(f"[{self.display_name()}] Error reading #{channel_name}: {e}")
+                    return False
+
+            min_amount = float(server_cfg.get("min_amount", 0) or 0)
+            if min_amount > 0:
+                amount = _extract_ticket_amount(messages)
+                if amount is None and target_message is not None:
+                    try:
+                        history = await self._client.get_channel_messages(channel_id, limit=10)
+                        amount = _extract_ticket_amount(history)
+                    except Exception:
+                        pass
+                if amount is None or amount < min_amount:
+                    log.info(
+                        f"[{self.display_name()}] Skipped (amount {amount} < {min_amount}): #{channel_name}"
+                    )
                     return False
 
             guild_name = (self._client.guilds.get(guild_id_str) or {}).get("name", guild_id_str)

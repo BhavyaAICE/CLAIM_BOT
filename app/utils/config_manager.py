@@ -193,6 +193,7 @@ def _default_server(guild_id: str, name: str = "") -> dict:
         "prefixes": [],
         "tracked_users": [],
         "tracked_roles": [],
+        "min_amount": 0.0,
         "notification_channel_id": 0,
     }
 
@@ -674,6 +675,35 @@ def get_tracked_roles(account_id: str, guild_id: str) -> list:
             .get(guild_id, {})
             .get("tracked_roles", [])
         )
+
+
+# ── Minimum ticket amount ────────────────────────────────────────────────────
+
+def get_min_amount(account_id: str, guild_id: str) -> float:
+    with _lock:
+        raw = (
+            _config.get("accounts", {})
+            .get(account_id, {})
+            .get("servers", {})
+            .get(guild_id, {})
+            .get("min_amount", 0.0)
+        )
+        try:
+            return max(0.0, float(raw or 0.0))
+        except (TypeError, ValueError):
+            return 0.0
+
+
+def set_min_amount(account_id: str, guild_id: str, amount: float):
+    try:
+        val = max(0.0, min(1_000_000_000.0, float(amount)))
+    except (TypeError, ValueError):
+        val = 0.0
+    with _lock:
+        srv = _ensure_server_no_lock(account_id, guild_id)
+        if srv is not None:
+            srv["min_amount"] = val
+            _save_unlocked()
 
 
 # ── Notification channel ────────────────────────────────────────────────────

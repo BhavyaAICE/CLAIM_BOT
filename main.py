@@ -610,6 +610,34 @@ class TicketClaimerApp(App):
         )
         body.add_widget(prefix_card)
 
+        # Minimum Ticket Amount Card
+        min_amt_card = GlassCard(orientation="vertical", size_hint_y=None, padding=dp(16), spacing=dp(10))
+        min_amt_card.bind(minimum_height=min_amt_card.setter("height"))
+        min_amt_card.add_widget(_section_header("bolt", "Minimum Ticket Amount", "#F59E0B"))
+        min_amt_card.add_widget(
+            _make_label(
+                "Only claim tickets whose deal/exchange amount is >= this value (e.g. 100 skips below $100). Set 0 to claim all.",
+                font_size=12.5,
+                color=(0.64, 0.72, 0.84, 0.92),
+            )
+        )
+        amt_row = BoxLayout(orientation="horizontal", size_hint_y=None, height=dp(48), spacing=dp(8))
+        self.min_amount_input = GlassInput(hint_text="e.g. 100 (or 0 to disable)", icon_name="bolt")
+        save_amt_btn = GlassButton(
+            text="Save",
+            icon_name="check",
+            variant="prominent",
+            size_hint=(None, None),
+            size=(dp(92), dp(48)),
+        )
+        save_amt_btn.bind(on_release=lambda *_: self.save_server_min_amount())
+        amt_row.add_widget(self.min_amount_input)
+        amt_row.add_widget(save_amt_btn)
+        min_amt_card.add_widget(amt_row)
+        self.min_amount_status = _make_label("", font_size=12, bold=True, color=(0.35, 0.94, 0.62, 1))
+        min_amt_card.add_widget(self.min_amount_status)
+        body.add_widget(min_amt_card)
+
         # Tracked Users Card
         users_card, self.user_id_input, self.users_list_detail, self.user_error = self._build_filter_card(
             icon_name="user",
@@ -1055,6 +1083,9 @@ class TicketClaimerApp(App):
         ch_id = srv.get("notification_channel_id", 0)
         self.notif_channel_input.text = str(ch_id) if ch_id else ""
         self.notif_channel_status.text = ""
+        min_amt = float(srv.get("min_amount", 0) or 0)
+        self.min_amount_input.text = (str(int(min_amt)) if min_amt.is_integer() else str(min_amt)) if min_amt > 0 else ""
+        self.min_amount_status.text = ""
         self.prefix_error.text = ""
         self.user_error.text = ""
         self.role_error.text = ""
@@ -1153,6 +1184,34 @@ class TicketClaimerApp(App):
             self.role_id_input.text = ""
             self._last_servers_key = None
             self._refresh_detail()
+
+    def save_server_min_amount(self):
+        if not self._detail_account_id or not self._detail_server_id:
+            return
+        raw = self.min_amount_input.text.strip().lstrip("$€£₹").replace(",", "")
+        if not raw or raw == "0":
+            cfg.set_min_amount(self._detail_account_id, self._detail_server_id, 0.0)
+            service_bridge.reload_config()
+            self._last_servers_key = None
+            self.min_amount_input.text = ""
+            self.min_amount_status.color = (0.35, 0.94, 0.62, 1)
+            self.min_amount_status.text = "Minimum amount filter disabled (claims all)."
+            return
+        try:
+            val = float(raw)
+            if val < 0:
+                raise ValueError
+        except ValueError:
+            self.min_amount_status.color = (0.98, 0.45, 0.50, 1)
+            self.min_amount_status.text = "Enter a valid positive number (e.g. 100 or 50.5)."
+            return
+        cfg.set_min_amount(self._detail_account_id, self._detail_server_id, val)
+        service_bridge.reload_config()
+        self._last_servers_key = None
+        fmt = str(int(val)) if val.is_integer() else str(val)
+        self.min_amount_input.text = fmt
+        self.min_amount_status.color = (0.35, 0.94, 0.62, 1)
+        self.min_amount_status.text = f"Saved: only claim tickets >= {fmt}."
 
     def save_server_notif_channel(self):
         if not self._detail_account_id or not self._detail_server_id:
@@ -1309,6 +1368,7 @@ class TicketClaimerApp(App):
                     len(srv.get("prefixes", [])),
                     len(srv.get("tracked_users", [])),
                     len(srv.get("tracked_roles", [])),
+                    float(srv.get("min_amount", 0) or 0),
                 )
                 for gid, srv in visible_items
             ),
@@ -1346,8 +1406,15 @@ class TicketClaimerApp(App):
 
         for gid, srv in visible_items:
             enabled = srv.get("enabled", False)
+            min_amt = float(srv.get("min_amount", 0) or 0)
+            min_part = (
+                f"   |   Min: {int(min_amt) if min_amt.is_integer() else min_amt}"
+                if min_amt > 0
+                else ""
+            )
             meta_txt = (
-                f"Prefixes: {len(srv.get('prefixes', []))}   |   "
+                f"Prefixes: {len(srv.get('prefixes', []))}"
+                f"{min_part}   |   "
                 f"Users: {len(srv.get('tracked_users', []))}   |   "
                 f"Roles: {len(srv.get('tracked_roles', []))}"
             )
