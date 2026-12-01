@@ -14,6 +14,7 @@ import os
 import random
 import ssl
 import struct
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -290,38 +291,84 @@ class _StdlibWebSocket:
         return None
 
 
-def _http_json_sync(
-    method: str,
-    url: str,
-    headers: dict[str, str],
-    json_body: Any,
-    ssl_ctx: ssl.SSLContext,
-    timeout: float = 12.0,
-) -> tuple[int, Any]:
-    """Perform a synchronous JSON HTTPS request using urllib (run in worker thread)."""
-    data_bytes = (
-        json.dumps(json_body, separators=(",", ":")).encode("utf-8")
-        if json_body is not None
-        else None
-    )
-    req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx) as resp:
-            status = getattr(resp, "status", 200)
-            if status == 204:
-                return 204, None
-            raw = resp.read()
-    except urllib.error.HTTPError as err:
-        status = err.code
-        raw = err.read() if err.fp else b""
+class _KeepAliveDiscordHTTP:
+    """Thread-safe persistent HTTPS keep-alive connection to discord.com:443."""
 
-    if status == 204 or not raw:
-        return status, None
-    text = raw.decode("utf-8", errors="replace")
-    try:
-        return status, json.loads(text)
-    except json.JSONDecodeError:
-        return status, text
+    def __init__(self, ssl_ctx: ssl.SSLContext, timeout: float = 12.0):
+        self._ssl_ctx = ssl_ctx
+        self._timeout = timeout
+        self._lock = threading.Lock()
+        self._conn: Optional[http.client.HTTPSConnection] = None
+
+    def _ensure_conn(self) -> http.client.HTTPSConnection:
+        if self._conn is None:
+            self._conn = http.client.HTTPSConnection(
+                "discord.com", 443, timeout=self._timeout, context=self._ssl_ctx
+            )
+        return self._conn
+
+    def _reset(self):
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+            self._conn = None
+
+    def warm(self):
+        """Pre-establish TLS connection so the first ticket claim skips handshake latency."""
+        with self._lock:
+            try:
+                conn = self._ensure_conn()
+                if conn.sock is None:
+                    conn.connect()
+            except Exception:
+                self._reset()
+
+    def close(self):
+        with self._lock:
+            self._reset()
+
+    def request_json(
+        self,
+        method: str,
+        api_path: str,
+        headers: dict[str, str],
+        json_body: Any = None,
+    ) -> tuple[int, Any]:
+        req_path = f"/api/v9{api_path}"
+        data_bytes = (
+            json.dumps(json_body, separators=(",", ":")).encode("utf-8")
+            if json_body is not None
+            else None
+        )
+        req_headers = dict(headers)
+        req_headers.setdefault("Connection", "keep-alive")
+        if data_bytes is None:
+            req_headers.pop("Content-Type", None)
+
+        with self._lock:
+            last_err = None
+            for _ in range(2):
+                conn = self._ensure_conn()
+                try:
+                    conn.request(method, req_path, body=data_bytes, headers=req_headers)
+                    resp = conn.getresponse()
+                    status = resp.status
+                    raw = resp.read()
+                    if status == 204 or not raw:
+                        return status, None
+                    text = raw.decode("utf-8", errors="replace")
+                    try:
+                        return status, json.loads(text)
+                    except json.JSONDecodeError:
+                        return status, text
+                except (http.client.HTTPException, OSError, ssl.SSLError) as err:
+                    last_err = err
+                    self._reset()
+            if last_err is not None:
+                raise last_err
+            return 0, None
 
 
 class DiscordLiteClient:
@@ -341,6 +388,7 @@ class DiscordLiteClient:
         self._ws: Optional[_StdlibWebSocket] = None
         self._hb_task: Optional[asyncio.Task] = None
         self._ssl_ctx = ssl.create_default_context(cafile=certifi.where())
+        self._http = _KeepAliveDiscordHTTP(self._ssl_ctx, timeout=12.0)
 
         self._handlers: dict[str, list[Callable[..., Coroutine[Any, Any, None]]]] = {}
 
@@ -372,17 +420,14 @@ class DiscordLiteClient:
     async def _request(self, method: str, path: str, json_body: Any = None) -> tuple[int, Any]:
         if self._closed:
             return 0, None
-        url = f"{API_BASE}{path}"
         for attempt in range(3):
             try:
                 status, body = await asyncio.to_thread(
-                    _http_json_sync,
+                    self._http.request_json,
                     method,
-                    url,
+                    path,
                     self._headers(),
                     json_body,
-                    self._ssl_ctx,
-                    12.0,
                 )
                 if status == 401:
                     raise LoginError("Unauthorized (token invalid or revoked)")
@@ -402,7 +447,7 @@ class DiscordLiteClient:
                 if attempt == 2:
                     log.warning(f"REST {method} {path} failed: {type(e).__name__}")
                     return 0, None
-                await asyncio.sleep(0.5 * (attempt + 1))
+                await asyncio.sleep(0.3 * (attempt + 1))
         return 429, None
 
     async def get_channel_messages(self, channel_id: str, limit: int = 15) -> list[dict]:
@@ -459,14 +504,19 @@ class DiscordLiteClient:
         if status not in (200, 204):
             raise RuntimeError(f"Interaction HTTP {status}")
 
-    async def send_channel_message(self, channel_id: str, content: str):
+    async def send_channel_message(self, channel_id: str, content: str) -> tuple[int, Any]:
         status, body = await self._request(
             "POST",
             f"/channels/{channel_id}/messages",
-            json_body={"content": content},
+            json_body={
+                "content": content,
+                "nonce": generate_nonce(),
+                "tts": False,
+            },
         )
         if status not in (200, 201):
             log.warning(f"send_channel_message HTTP {status}: {body}")
+        return status, body
 
     async def send_dm(self, recipient_user_id: str, content: str):
         status, dm_ch = await self._request(
@@ -526,6 +576,7 @@ class DiscordLiteClient:
                 await self._ws.close()
             except Exception:
                 pass
+        self._http.close()
 
     async def _stop_heartbeat(self):
         if self._hb_task and not self._hb_task.done():
@@ -642,9 +693,11 @@ class DiscordLiteClient:
             self.session_id = d.get("session_id", "")
             self.resume_gateway_url = d.get("resume_gateway_url", "")
             self._cache_ready_guilds(d.get("guilds", []))
+            asyncio.create_task(asyncio.to_thread(self._http.warm))
             await self._emit("ready")
 
         elif event == "RESUMED":
+            asyncio.create_task(asyncio.to_thread(self._http.warm))
             await self._emit("resumed")
 
         elif event == "GUILD_CREATE":
@@ -670,6 +723,9 @@ class DiscordLiteClient:
             if gid and author.get("id") and isinstance(member.get("roles"), list):
                 self.member_roles[(str(gid), str(author["id"]))] = [str(r) for r in member["roles"]]
             await self._emit("message", d)
+
+        elif event == "MESSAGE_UPDATE":
+            await self._emit("message_update", d)
 
     def _cache_ready_guilds(self, guilds: list[dict]):
         for g in guilds:

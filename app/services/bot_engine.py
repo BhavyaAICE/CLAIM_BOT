@@ -341,7 +341,69 @@ class AccountRunner:
                 self.guilds = [{"id": g["id"], "name": g["name"]} for g in guilds]
                 cfg.ensure_servers_batch(self.account_id, self.guilds)
 
-    async def _try_claim(self, channel: dict, guild_id_str: str, target_message: Optional[dict] = None) -> bool:
+    async def _record_claim_success(
+        self,
+        channel_id: str,
+        channel_name: str,
+        guild_id_str: str,
+        opener_id: Optional[str],
+        server_cfg: dict,
+        mode_tag: str = "",
+    ):
+        guild_name = (self._client.guilds.get(guild_id_str) or {}).get("name", guild_id_str)
+        opener_label = opener_id or "Unknown"
+        if opener_id and self._client:
+            try:
+                info = await self._client.get_user_info(opener_id)
+                if info and info.get("username"):
+                    opener_label = info["username"]
+            except Exception:
+                pass
+
+        acct_label = self.username or self.display_name()
+        suffix = f" [{mode_tag}]" if mode_tag else ""
+        log.info(
+            f"[{self.display_name()}] CLAIMED #{channel_name} "
+            f"in {guild_name} (by {opener_label}){suffix}"
+        )
+        state.add_claim(
+            account_id=self.account_id,
+            account_name=acct_label,
+            channel_name=channel_name,
+            guild_name=guild_name,
+            user_name=opener_label,
+        )
+
+        channel_url = f"https://discord.com/channels/{guild_id_str}/{channel_id}"
+        asyncio.create_task(
+            notifier.notify_claim(
+                account_name=acct_label,
+                channel_name=channel_name,
+                guild_name=guild_name,
+                opener_name=opener_label,
+                channel_url=channel_url,
+                claiming_client=self._client,
+                fallback_clients=[c for c, _ in get_connected_clients()],
+            )
+        )
+
+        notif_id = server_cfg.get("notification_channel_id", 0)
+        if notif_id and self._client:
+            try:
+                await self._client.send_channel_message(
+                    str(notif_id),
+                    f"Auto-claimed **#{channel_name}** ({self.display_name()})\n{channel_url}",
+                )
+            except Exception:
+                pass
+
+    async def _try_claim(
+        self,
+        channel: dict,
+        guild_id_str: str,
+        target_message: Optional[dict] = None,
+        instant_command: bool = False,
+    ) -> bool:
         channel_id = str(channel.get("id", ""))
         channel_name = channel.get("name", channel_id)
         if not channel_id:
@@ -371,8 +433,30 @@ class AccountRunner:
                     log.info(f"[{self.display_name()}] Skipped (role): #{channel_name} by {opener_id}")
                     return False
 
+        claim_mode = "command" if str(server_cfg.get("claim_mode", "button")).lower() == "command" else "button"
+        claim_cmd = str(server_cfg.get("claim_command") or ",c").strip() or ",c"
+        min_amount = float(server_cfg.get("min_amount", 0) or 0)
+        max_amount = float(server_cfg.get("max_amount", 0) or 0)
+        has_range = min_amount > 0 or max_amount > 0
+
         self._in_flight_channels.add(channel_id)
         try:
+            # Fast path: Command mode without amount filter fires immediately with 0 REST GETs
+            if claim_mode == "command" and instant_command and not has_range:
+                self._claimed_channel_ids.add(channel_id)
+                status, _ = await self._client.send_channel_message(channel_id, claim_cmd)
+                if status == 403:
+                    await asyncio.sleep(0.18)
+                    status, _ = await self._client.send_channel_message(channel_id, claim_cmd)
+                if status not in (200, 201):
+                    self._claimed_channel_ids.discard(channel_id)
+                    self.last_error = f"Command {claim_cmd} HTTP {status}"
+                    return False
+                await self._record_claim_success(
+                    channel_id, channel_name, guild_id_str, opener_id, server_cfg, mode_tag=claim_cmd
+                )
+                return True
+
             if target_message is not None:
                 messages = [target_message]
             else:
@@ -385,9 +469,7 @@ class AccountRunner:
                     log.error(f"[{self.display_name()}] Error reading #{channel_name}: {e}")
                     return False
 
-            min_amount = float(server_cfg.get("min_amount", 0) or 0)
-            max_amount = float(server_cfg.get("max_amount", 0) or 0)
-            if min_amount > 0 or max_amount > 0:
+            if has_range:
                 amount = _extract_ticket_amount(messages)
                 if amount is None and target_message is not None:
                     try:
@@ -411,54 +493,27 @@ class AccountRunner:
                     )
                     return False
 
-            guild_name = (self._client.guilds.get(guild_id_str) or {}).get("name", guild_id_str)
+            if claim_mode == "command":
+                self._claimed_channel_ids.add(channel_id)
+                status, _ = await self._client.send_channel_message(channel_id, claim_cmd)
+                if status not in (200, 201):
+                    self._claimed_channel_ids.discard(channel_id)
+                    self.last_error = f"Command {claim_cmd} HTTP {status}"
+                    return False
+                await self._record_claim_success(
+                    channel_id, channel_name, guild_id_str, opener_id, server_cfg, mode_tag=claim_cmd
+                )
+                return True
+
             for message in messages:
                 for btn in iter_buttons(message.get("components", [])):
                     if _is_claim_button(btn):
                         self._claimed_channel_ids.add(channel_id)
                         try:
                             await self._client.click_button(message, btn, guild_id_str)
-                            opener_label = opener_id or "Unknown"
-                            if opener_id:
-                                info = await self._client.get_user_info(opener_id)
-                                if info and info.get("username"):
-                                    opener_label = info["username"]
-
-                            acct_label = self.username or self.display_name()
-                            log.info(
-                                f"[{self.display_name()}] CLAIMED #{channel_name} "
-                                f"in {guild_name} (by {opener_label})"
+                            await self._record_claim_success(
+                                channel_id, channel_name, guild_id_str, opener_id, server_cfg
                             )
-                            state.add_claim(
-                                account_id=self.account_id,
-                                account_name=acct_label,
-                                channel_name=channel_name,
-                                guild_name=guild_name,
-                                user_name=opener_label,
-                            )
-
-                            channel_url = f"https://discord.com/channels/{guild_id_str}/{channel_id}"
-                            asyncio.create_task(
-                                notifier.notify_claim(
-                                    account_name=acct_label,
-                                    channel_name=channel_name,
-                                    guild_name=guild_name,
-                                    opener_name=opener_label,
-                                    channel_url=channel_url,
-                                    claiming_client=self._client,
-                                    fallback_clients=[c for c, _ in get_connected_clients()],
-                                )
-                            )
-
-                            notif_id = server_cfg.get("notification_channel_id", 0)
-                            if notif_id and self._client:
-                                try:
-                                    await self._client.send_channel_message(
-                                        str(notif_id),
-                                        f"Auto-claimed **#{channel_name}** ({self.display_name()})\n{channel_url}",
-                                    )
-                                except Exception:
-                                    pass
                             return True
                         except Exception as e:
                             log.error(f"[{self.display_name()}] Failed to click Claim: {e}")
@@ -520,18 +575,20 @@ class AccountRunner:
 
             guild_name = (client.guilds.get(guild_id_str) or {}).get("name", guild_id_str)
             log.info(f"[{self.display_name()}] New channel: #{channel.get('name', '')} in {guild_name}")
-            await asyncio.sleep(cfg.get_delay())
-            await self._try_claim(channel, guild_id_str)
+            is_cmd = str(server_cfg.get("claim_mode", "button")).lower() == "command"
+            has_range = float(server_cfg.get("min_amount", 0) or 0) > 0 or float(server_cfg.get("max_amount", 0) or 0) > 0
+            if is_cmd and not has_range:
+                # Zero-delay instant command send
+                await self._try_claim(channel, guild_id_str, instant_command=True)
+                return
+            if not is_cmd:
+                await asyncio.sleep(cfg.get_delay())
+                await self._try_claim(channel, guild_id_str)
 
-        @client.on("message")
-        async def on_message(message):
+        async def _handle_ticket_message(message: dict, is_update: bool = False):
             guild_id_str = str(message.get("guild_id") or "")
             if not guild_id_str:
                 return
-            author = message.get("author") or {}
-            if not author.get("bot"):
-                return
-
             channel_id = str(message.get("channel_id", ""))
             if not channel_id:
                 return
@@ -542,13 +599,34 @@ class AccountRunner:
             if not server_cfg or not server_cfg.get("enabled", False):
                 return
 
-            buttons = iter_buttons(message.get("components", []))
-            if not any(_is_claim_button(b) for b in buttons):
-                return
+            is_cmd = str(server_cfg.get("claim_mode", "button")).lower() == "command"
+            if is_cmd:
+                # Command mode works even when buttons are disabled or absent
+                if is_update and not (message.get("embeds") or message.get("content")):
+                    return
+                if not is_update:
+                    author = message.get("author") or {}
+                    if not author.get("bot"):
+                        return
+            else:
+                if not is_update:
+                    author = message.get("author") or {}
+                    if not author.get("bot"):
+                        return
+                buttons = iter_buttons(message.get("components", []))
+                if not any(_is_claim_button(b) for b in buttons):
+                    return
 
             channel = client.channels.get(channel_id) or {"id": channel_id, "name": channel_id, "guild_id": guild_id_str}
-            log.info(f"[{self.display_name()}] Claim button in #{channel.get('name', channel_id)}")
             await self._try_claim(channel, guild_id_str, target_message=message)
+
+        @client.on("message")
+        async def on_message(message):
+            await _handle_ticket_message(message, is_update=False)
+
+        @client.on("message_update")
+        async def on_message_update(message):
+            await _handle_ticket_message(message, is_update=True)
 
         @client.on("network_error")
         async def on_network_error(msg: str):

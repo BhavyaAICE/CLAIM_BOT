@@ -195,6 +195,8 @@ def _default_server(guild_id: str, name: str = "") -> dict:
         "tracked_roles": [],
         "min_amount": 0.0,
         "max_amount": 0.0,
+        "claim_mode": "button",
+        "claim_command": ",c",
         "notification_channel_id": 0,
     }
 
@@ -723,6 +725,51 @@ def get_min_amount(account_id: str, guild_id: str) -> float:
 def set_min_amount(account_id: str, guild_id: str, amount: float):
     _, mx = get_amount_range(account_id, guild_id)
     set_amount_range(account_id, guild_id, amount, mx)
+
+
+# ── Claim mode & command ─────────────────────────────────────────────────────
+
+def get_claim_mode(account_id: str, guild_id: str) -> str:
+    with _lock:
+        raw = (
+            _config.get("accounts", {})
+            .get(account_id, {})
+            .get("servers", {})
+            .get(guild_id, {})
+            .get("claim_mode", "button")
+        )
+        return "command" if str(raw).lower() == "command" else "button"
+
+
+def set_claim_mode(account_id: str, guild_id: str, mode: str):
+    clean_mode = "command" if str(mode).lower() == "command" else "button"
+    with _lock:
+        srv = _ensure_server_no_lock(account_id, guild_id)
+        if srv is not None:
+            srv["claim_mode"] = clean_mode
+            _save_unlocked()
+
+
+def get_claim_command(account_id: str, guild_id: str) -> str:
+    with _lock:
+        raw = (
+            _config.get("accounts", {})
+            .get(account_id, {})
+            .get("servers", {})
+            .get(guild_id, {})
+            .get("claim_command", ",c")
+        )
+        val = str(raw or "").strip()
+        return val or ",c"
+
+
+def set_claim_command(account_id: str, guild_id: str, command: str):
+    clean_cmd = str(command or "").strip()[:100] or ",c"
+    with _lock:
+        srv = _ensure_server_no_lock(account_id, guild_id)
+        if srv is not None:
+            srv["claim_command"] = clean_cmd
+            _save_unlocked()
 
 
 # ── Notification channel ────────────────────────────────────────────────────

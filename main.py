@@ -599,6 +599,54 @@ class TicketClaimerApp(App):
         power_card.add_widget(self.detail_toggle_btn)
         body.add_widget(power_card)
 
+        # Claim Mode Card (Button Click vs Command ,c)
+        mode_card = GlassCard(orientation="vertical", size_hint_y=None, padding=dp(16), spacing=dp(10))
+        mode_card.bind(minimum_height=mode_card.setter("height"))
+        mode_card.add_widget(_section_header("bolt", "Claim Mode", "#38BDF8"))
+        mode_card.add_widget(
+            _make_label(
+                "Button Click clicks the Claim button. Command mode sends your command (default ,c) as fast as possible — ideal when buttons are disabled.",
+                font_size=12.5,
+                color=(0.64, 0.72, 0.84, 0.92),
+            )
+        )
+        mode_btns = BoxLayout(orientation="horizontal", size_hint_y=None, height=dp(42), spacing=dp(8))
+        self.mode_button_btn = GlassButton(
+            text="Button Click",
+            icon_name="bolt",
+            variant="prominent",
+            font_size=dp(12.5),
+        )
+        self.mode_button_btn.bind(on_release=lambda *_: self.set_server_claim_mode("button"))
+        self.mode_command_btn = GlassButton(
+            text="Command (,c)",
+            icon_name="tag",
+            variant="glass",
+            font_size=dp(12.5),
+        )
+        self.mode_command_btn.bind(on_release=lambda *_: self.set_server_claim_mode("command"))
+        mode_btns.add_widget(self.mode_button_btn)
+        mode_btns.add_widget(self.mode_command_btn)
+        mode_card.add_widget(mode_btns)
+
+        cmd_row = BoxLayout(orientation="horizontal", size_hint_y=None, height=dp(48), spacing=dp(8))
+        self.claim_command_input = GlassInput(hint_text="Claim command (default: ,c)", icon_name="tag")
+        save_cmd_btn = GlassButton(
+            text="Save",
+            icon_name="check",
+            variant="glass",
+            size_hint=(None, None),
+            size=(dp(92), dp(48)),
+        )
+        save_cmd_btn.bind(on_release=lambda *_: self.save_server_claim_command())
+        cmd_row.add_widget(self.claim_command_input)
+        cmd_row.add_widget(save_cmd_btn)
+        mode_card.add_widget(cmd_row)
+
+        self.claim_mode_status = _make_label("", font_size=12, bold=True, color=(0.35, 0.94, 0.62, 1))
+        mode_card.add_widget(self.claim_mode_status)
+        body.add_widget(mode_card)
+
         # Prefixes Card
         prefix_card, self.prefix_input, self.prefixes_chips, self.prefix_error = self._build_filter_card(
             icon_name="tag",
@@ -1082,6 +1130,15 @@ class TicketClaimerApp(App):
         self.detail_power_icon.icon_color = "#34D399" if enabled else "#94A3B8"
         self.detail_toggle_btn.text = "Disable" if enabled else "Enable"
         self.detail_toggle_btn.variant = "danger" if enabled else "success"
+
+        cmode = "command" if str(srv.get("claim_mode", "button")).lower() == "command" else "button"
+        ccmd = str(srv.get("claim_command") or ",c").strip() or ",c"
+        self.mode_button_btn.variant = "prominent" if cmode == "button" else "glass"
+        self.mode_command_btn.variant = "prominent" if cmode == "command" else "glass"
+        self.mode_command_btn.text = f"Command ({ccmd})"
+        self.claim_command_input.text = ccmd
+        self.claim_mode_status.text = ""
+
         ch_id = srv.get("notification_channel_id", 0)
         self.notif_channel_input.text = str(ch_id) if ch_id else ""
         self.notif_channel_status.text = ""
@@ -1188,6 +1245,33 @@ class TicketClaimerApp(App):
             self.role_id_input.text = ""
             self._last_servers_key = None
             self._refresh_detail()
+
+    def set_server_claim_mode(self, mode: str):
+        if not self._detail_account_id or not self._detail_server_id:
+            return
+        cfg.set_claim_mode(self._detail_account_id, self._detail_server_id, mode)
+        service_bridge.reload_config()
+        self._last_servers_key = None
+        self._refresh_detail()
+        self.claim_mode_status.color = (0.35, 0.94, 0.62, 1)
+        if mode == "command":
+            cmd = cfg.get_claim_command(self._detail_account_id, self._detail_server_id)
+            self.claim_mode_status.text = f"Switched to Command mode ({cmd})."
+        else:
+            self.claim_mode_status.text = "Switched to Button Click mode."
+
+    def save_server_claim_command(self):
+        if not self._detail_account_id or not self._detail_server_id:
+            return
+        cmd = self.claim_command_input.text.strip()
+        if not cmd:
+            cmd = ",c"
+        cfg.set_claim_command(self._detail_account_id, self._detail_server_id, cmd)
+        service_bridge.reload_config()
+        self._last_servers_key = None
+        self._refresh_detail()
+        self.claim_mode_status.color = (0.35, 0.94, 0.62, 1)
+        self.claim_mode_status.text = f"Saved command: {cmd}"
 
     def _parse_amount_input(self, raw_text: str) -> float:
         cleaned = raw_text.strip().lstrip("$€£₹").replace(",", "")
@@ -1390,6 +1474,8 @@ class TicketClaimerApp(App):
                     len(srv.get("tracked_roles", [])),
                     float(srv.get("min_amount", 0) or 0),
                     float(srv.get("max_amount", 0) or 0),
+                    str(srv.get("claim_mode", "button")),
+                    str(srv.get("claim_command", ",c")),
                 )
                 for gid, srv in visible_items
             ),
@@ -1437,9 +1523,12 @@ class TicketClaimerApp(App):
                 amt_part = f"   |   Max: {self._fmt_amount(max_amt)}"
             else:
                 amt_part = ""
+            cmode = "command" if str(srv.get("claim_mode", "button")).lower() == "command" else "button"
+            ccmd = str(srv.get("claim_command") or ",c").strip() or ",c"
+            mode_part = f"   |   Cmd: {ccmd}" if cmode == "command" else ""
             meta_txt = (
                 f"Prefixes: {len(srv.get('prefixes', []))}"
-                f"{amt_part}   |   "
+                f"{amt_part}{mode_part}   |   "
                 f"Users: {len(srv.get('tracked_users', []))}   |   "
                 f"Roles: {len(srv.get('tracked_roles', []))}"
             )
