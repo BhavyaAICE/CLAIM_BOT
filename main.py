@@ -201,6 +201,8 @@ class TicketClaimerApp(App):
     _event_refresh_ev = None
     _poll_in_flight = False
     _latest_snapshot = None
+    _snapshot_seq = 0
+    _applied_seq = 0
 
     def build(self):
         self.title = "Ticket Claimer"
@@ -965,11 +967,14 @@ class TicketClaimerApp(App):
         self.dock.select_tab("servers")
 
     def _run_bridge_async(self, fn, *args):
+        self._snapshot_seq += 1
+        op_seq = self._snapshot_seq
+
         def _worker():
             try:
                 fn(*args)
                 snap = service_bridge.get_snapshot()
-                Clock.schedule_once(lambda dt: self._apply_snapshot(snap))
+                Clock.schedule_once(lambda dt: self._apply_snapshot(snap, seq=op_seq))
             except Exception:
                 pass
         threading.Thread(target=_worker, daemon=True).start()
@@ -1665,11 +1670,13 @@ class TicketClaimerApp(App):
         if self._poll_in_flight:
             return
         self._poll_in_flight = True
+        self._snapshot_seq += 1
+        poll_seq = self._snapshot_seq
 
         def _worker():
             try:
                 snap = service_bridge.get_snapshot()
-                Clock.schedule_once(lambda _dt: self._apply_snapshot(snap))
+                Clock.schedule_once(lambda _dt: self._apply_snapshot(snap, seq=poll_seq))
             except Exception:
                 pass
             finally:
@@ -1680,7 +1687,11 @@ class TicketClaimerApp(App):
     def _refresh_ui(self, dt=None):
         self._trigger_snapshot_poll()
 
-    def _apply_snapshot(self, snap: dict):
+    def _apply_snapshot(self, snap: dict, seq: int = 0):
+        if seq and seq < self._applied_seq:
+            return
+        if seq:
+            self._applied_seq = seq
         self._latest_snapshot = snap
         runners_data = snap.get("runners", [])
 

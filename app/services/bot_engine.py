@@ -288,6 +288,97 @@ def _is_claim_button(button: dict) -> bool:
     return any(kw in cleaned for kw in cfg.get_claim_keywords())
 
 
+_UNCLAIMED_SENTINELS = {
+    "",
+    "not claimed",
+    "unclaimed",
+    "none",
+    "no one",
+    "nobody",
+    "n/a",
+    "na",
+    "-",
+    "--",
+    "waiting",
+    "pending",
+    "open",
+    "available",
+}
+
+_CLAIMED_FIELD_KEYWORDS = (
+    "claimed by",
+    "ticket claimed",
+    "claimed",
+    "handler",
+    "assigned to",
+    "staff",
+    "exchanger",
+    "moderator",
+)
+
+_CLAIMED_LINE_RE = re.compile(
+    r"(?:ticket\s+)?claimed\s+by\s*[:\-]?\s*(.+)",
+    re.IGNORECASE,
+)
+
+_CLAIMED_PHRASE_RE = re.compile(
+    r"\b(?:already\s+claimed|ticket\s+(?:has\s+been|is)\s+claimed|claimed\s+this\s+ticket)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_unclaimed_value(val: str) -> bool:
+    cleaned = strip_emoji(str(val or "")).strip().strip("`*_:-").lower()
+    return cleaned in _UNCLAIMED_SENTINELS
+
+
+def _is_ticket_already_claimed(messages: list[dict], claim_cmd: str = ",c") -> bool:
+    """Return True if messages show the ticket is already claimed or claim_cmd was already sent."""
+    cmd_low = (claim_cmd or ",c").strip().lower()
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        content = str(msg.get("content") or "").strip()
+        content_low = content.lower()
+        if cmd_low and (content_low == cmd_low or content_low.startswith(cmd_low + " ")):
+            return True
+        if content and _CLAIMED_PHRASE_RE.search(content):
+            return True
+        for line in content.splitlines():
+            m = _CLAIMED_LINE_RE.search(strip_emoji(line))
+            if m and not _is_unclaimed_value(m.group(1)):
+                return True
+
+        for emb in msg.get("embeds", []) or []:
+            if not isinstance(emb, dict):
+                continue
+            desc = str(emb.get("description") or "")
+            if desc and _CLAIMED_PHRASE_RE.search(desc):
+                return True
+            for line in desc.splitlines():
+                m = _CLAIMED_LINE_RE.search(strip_emoji(line))
+                if m and not _is_unclaimed_value(m.group(1)):
+                    return True
+            for fld in emb.get("fields", []) or []:
+                fname = strip_emoji(str(fld.get("name") or "")).strip().lower()
+                fval = str(fld.get("value") or "").strip()
+                if any(kw in fname for kw in _CLAIMED_FIELD_KEYWORDS):
+                    if not _is_unclaimed_value(fval):
+                        return True
+
+        for btn in iter_buttons(msg.get("components", [])):
+            lbl = strip_emoji(str(btn.get("label") or "")).strip().lower()
+            if lbl in ("claimed", "unclaim", "already claimed"):
+                return True
+
+    return False
+
+
+_global_claim_lock = threading.Lock()
+_global_claimed_channels: set[str] = set()
+_global_in_flight_channels: set[str] = set()
+
+
 # ── Per-Account Bot Runner ───────────────────────────────────────────────────
 
 class AccountRunner:
@@ -408,52 +499,89 @@ class AccountRunner:
         channel_name = channel.get("name", channel_id)
         if not channel_id:
             return False
-        if channel_id in self._claimed_channel_ids or channel_id in self._in_flight_channels:
-            return False
 
-        server_cfg = cfg.get_server(self.account_id, guild_id_str)
-        if not server_cfg or not server_cfg.get("enabled", False):
-            return False
-
-        if not _matches_prefix(channel_name, server_cfg.get("prefixes", [])):
-            log.info(f"[{self.display_name()}] Skipped (prefix): #{channel_name}")
-            return False
-
-        opener_id = _get_ticket_opener_id(channel)
-        tracked_users = server_cfg.get("tracked_users", [])
-        tracked_roles = server_cfg.get("tracked_roles", [])
-
-        if opener_id:
-            if not _matches_tracked_user(opener_id, tracked_users):
-                log.info(f"[{self.display_name()}] Skipped (user): #{channel_name} by {opener_id}")
+        with _global_claim_lock:
+            if (
+                channel_id in self._claimed_channel_ids
+                or channel_id in self._in_flight_channels
+                or channel_id in _global_claimed_channels
+                or channel_id in _global_in_flight_channels
+            ):
                 return False
-            if tracked_roles and self._client:
-                opener_roles = await self._client.get_member_roles(guild_id_str, opener_id)
-                if not _matches_tracked_role(opener_roles, tracked_roles):
-                    log.info(f"[{self.display_name()}] Skipped (role): #{channel_name} by {opener_id}")
+            self._in_flight_channels.add(channel_id)
+            _global_in_flight_channels.add(channel_id)
+
+        try:
+            server_cfg = cfg.get_server(self.account_id, guild_id_str)
+            if not server_cfg or not server_cfg.get("enabled", False):
+                return False
+
+            if not _matches_prefix(channel_name, server_cfg.get("prefixes", [])):
+                log.info(f"[{self.display_name()}] Skipped (prefix): #{channel_name}")
+                return False
+
+            opener_id = _get_ticket_opener_id(channel)
+            tracked_users = server_cfg.get("tracked_users", [])
+            tracked_roles = server_cfg.get("tracked_roles", [])
+
+            if opener_id:
+                if not _matches_tracked_user(opener_id, tracked_users):
+                    log.info(f"[{self.display_name()}] Skipped (user): #{channel_name} by {opener_id}")
+                    return False
+                if tracked_roles and self._client:
+                    opener_roles = await self._client.get_member_roles(guild_id_str, opener_id)
+                    if not _matches_tracked_role(opener_roles, tracked_roles):
+                        log.info(f"[{self.display_name()}] Skipped (role): #{channel_name} by {opener_id}")
+                        return False
+
+            claim_mode = "command" if str(server_cfg.get("claim_mode", "button")).lower() == "command" else "button"
+            claim_cmd = str(server_cfg.get("claim_command") or ",c").strip() or ",c"
+            min_amount = float(server_cfg.get("min_amount", 0) or 0)
+            max_amount = float(server_cfg.get("max_amount", 0) or 0)
+            has_range = min_amount > 0 or max_amount > 0
+
+            # Fast pre-check on target_message before any REST call
+            if target_message is not None and _is_ticket_already_claimed([target_message], claim_cmd):
+                self._claimed_channel_ids.add(channel_id)
+                with _global_claim_lock:
+                    _global_claimed_channels.add(channel_id)
+                log.info(f"[{self.display_name()}] Skipped (already claimed): #{channel_name}")
+                return False
+
+            # Fast path: Command mode without amount filter checks recent messages quickly then sends once
+            if claim_mode == "command" and instant_command and not has_range:
+                try:
+                    recent = await self._client.get_channel_messages(channel_id, limit=5)
+                except PermissionError:
+                    log.warning(f"[{self.display_name()}] No permission to read #{channel_name}")
+                    return False
+                except Exception:
+                    recent = []
+
+                if recent and _is_ticket_already_claimed(recent, claim_cmd):
+                    self._claimed_channel_ids.add(channel_id)
+                    with _global_claim_lock:
+                        _global_claimed_channels.add(channel_id)
+                    log.info(f"[{self.display_name()}] Skipped (already claimed): #{channel_name}")
                     return False
 
-        claim_mode = "command" if str(server_cfg.get("claim_mode", "button")).lower() == "command" else "button"
-        claim_cmd = str(server_cfg.get("claim_command") or ",c").strip() or ",c"
-        min_amount = float(server_cfg.get("min_amount", 0) or 0)
-        max_amount = float(server_cfg.get("max_amount", 0) or 0)
-        has_range = min_amount > 0 or max_amount > 0
-
-        self._in_flight_channels.add(channel_id)
-        try:
-            # Fast path: Command mode without amount filter fires immediately with 0 REST GETs
-            if claim_mode == "command" and instant_command and not has_range:
                 self._claimed_channel_ids.add(channel_id)
+                with _global_claim_lock:
+                    _global_claimed_channels.add(channel_id)
                 status, _ = await self._client.send_channel_message(channel_id, claim_cmd)
                 if status == 403:
-                    await asyncio.sleep(0.18)
+                    await asyncio.sleep(0.05)
                     status, _ = await self._client.send_channel_message(channel_id, claim_cmd)
                 if status not in (200, 201):
                     self._claimed_channel_ids.discard(channel_id)
+                    with _global_claim_lock:
+                        _global_claimed_channels.discard(channel_id)
                     self.last_error = f"Command {claim_cmd} HTTP {status}"
                     return False
-                await self._record_claim_success(
-                    channel_id, channel_name, guild_id_str, opener_id, server_cfg, mode_tag=claim_cmd
+                asyncio.create_task(
+                    self._record_claim_success(
+                        channel_id, channel_name, guild_id_str, opener_id, server_cfg, mode_tag=claim_cmd
+                    )
                 )
                 return True
 
@@ -469,11 +597,24 @@ class AccountRunner:
                     log.error(f"[{self.display_name()}] Error reading #{channel_name}: {e}")
                     return False
 
+            if _is_ticket_already_claimed(messages, claim_cmd):
+                self._claimed_channel_ids.add(channel_id)
+                with _global_claim_lock:
+                    _global_claimed_channels.add(channel_id)
+                log.info(f"[{self.display_name()}] Skipped (already claimed): #{channel_name}")
+                return False
+
             if has_range:
                 amount = _extract_ticket_amount(messages)
                 if amount is None and target_message is not None:
                     try:
                         history = await self._client.get_channel_messages(channel_id, limit=10)
+                        if _is_ticket_already_claimed(history, claim_cmd):
+                            self._claimed_channel_ids.add(channel_id)
+                            with _global_claim_lock:
+                                _global_claimed_channels.add(channel_id)
+                            log.info(f"[{self.display_name()}] Skipped (already claimed): #{channel_name}")
+                            return False
                         amount = _extract_ticket_amount(history)
                     except Exception:
                         pass
@@ -495,13 +636,19 @@ class AccountRunner:
 
             if claim_mode == "command":
                 self._claimed_channel_ids.add(channel_id)
+                with _global_claim_lock:
+                    _global_claimed_channels.add(channel_id)
                 status, _ = await self._client.send_channel_message(channel_id, claim_cmd)
                 if status not in (200, 201):
                     self._claimed_channel_ids.discard(channel_id)
+                    with _global_claim_lock:
+                        _global_claimed_channels.discard(channel_id)
                     self.last_error = f"Command {claim_cmd} HTTP {status}"
                     return False
-                await self._record_claim_success(
-                    channel_id, channel_name, guild_id_str, opener_id, server_cfg, mode_tag=claim_cmd
+                asyncio.create_task(
+                    self._record_claim_success(
+                        channel_id, channel_name, guild_id_str, opener_id, server_cfg, mode_tag=claim_cmd
+                    )
                 )
                 return True
 
@@ -509,10 +656,14 @@ class AccountRunner:
                 for btn in iter_buttons(message.get("components", [])):
                     if _is_claim_button(btn):
                         self._claimed_channel_ids.add(channel_id)
+                        with _global_claim_lock:
+                            _global_claimed_channels.add(channel_id)
                         try:
                             await self._client.click_button(message, btn, guild_id_str)
-                            await self._record_claim_success(
-                                channel_id, channel_name, guild_id_str, opener_id, server_cfg
+                            asyncio.create_task(
+                                self._record_claim_success(
+                                    channel_id, channel_name, guild_id_str, opener_id, server_cfg
+                                )
                             )
                             return True
                         except Exception as e:
@@ -523,6 +674,8 @@ class AccountRunner:
             return False
         finally:
             self._in_flight_channels.discard(channel_id)
+            with _global_claim_lock:
+                _global_in_flight_channels.discard(channel_id)
 
     def _run_loop(self, token: str):
         self._loop = asyncio.new_event_loop()

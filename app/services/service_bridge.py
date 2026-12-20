@@ -286,20 +286,24 @@ def stop_server():
 
 def _remote_get(path: str) -> Optional[dict]:
     for reload_tok in (False, True):
-        try:
-            req = urllib.request.Request(
-                f"{_BASE_URL}{path}",
-                headers={"X-Bridge-Token": _get_ipc_token(force_reload=reload_tok)},
-                method="GET",
-            )
-            with urllib.request.urlopen(req, timeout=0.6) as resp:
-                return json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as err:
-            if err.code == 401 and not reload_tok:
-                continue
-            return None
-        except Exception:
-            return None
+        for attempt in range(2):
+            try:
+                req = urllib.request.Request(
+                    f"{_BASE_URL}{path}",
+                    headers={"X-Bridge-Token": _get_ipc_token(force_reload=reload_tok)},
+                    method="GET",
+                )
+                with urllib.request.urlopen(req, timeout=1.5) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as err:
+                if err.code == 401 and not reload_tok:
+                    break
+                return None
+            except Exception:
+                if attempt == 0 and _remote_ever_connected:
+                    time.sleep(0.08)
+                    continue
+                return None
     return None
 
 
@@ -316,7 +320,7 @@ def _remote_post(path: str, payload: dict) -> tuple[bool, int]:
                 },
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=0.8):
+            with urllib.request.urlopen(req, timeout=2.0):
                 return True, 200
         except urllib.error.HTTPError as err:
             if err.code == 401 and not reload_tok:
@@ -366,19 +370,31 @@ def _synthetic_snapshot(status_msg: str = "", starting_accounts: bool = False) -
     }
 
 
-def _sync_local_running_to_service(remote_data: dict):
-    """Ensure local fallback bots are handed over cleanly before stopping local runners."""
-    if not remote_data.get("any_running"):
-        local_running = [r.account_id for r in bot_engine.get_all_runners() if r.is_running]
-        if local_running:
-            for aid in local_running:
-                _remote_post("/action", {"action": "start_account", "account_id": aid})
-        elif _pending_start_all:
-            _remote_post("/action", {"action": "start_all"})
-        elif _pending_accounts:
-            for aid in list(_pending_accounts):
-                _remote_post("/action", {"action": "start_account", "account_id": aid})
-    bot_engine.stop_all()
+def _sync_local_running_to_service(remote_data: dict) -> bool:
+    """Hand over local fallback bots to the foreground service before stopping local runners."""
+    if remote_data.get("any_running"):
+        bot_engine.stop_all()
+        return True
+
+    handed_over = True
+    local_running = [r.account_id for r in bot_engine.get_all_runners() if r.is_running]
+    if local_running:
+        for aid in local_running:
+            ok, _ = _remote_post("/action", {"action": "start_account", "account_id": aid})
+            if not ok:
+                handed_over = False
+    elif _pending_start_all:
+        ok, _ = _remote_post("/action", {"action": "start_all"})
+        handed_over = ok
+    elif _pending_accounts:
+        for aid in list(_pending_accounts):
+            ok, _ = _remote_post("/action", {"action": "start_account", "account_id": aid})
+            if not ok:
+                handed_over = False
+
+    if handed_over:
+        bot_engine.stop_all()
+    return handed_over
 
 
 def _start_pending_local():
@@ -391,17 +407,19 @@ def _start_pending_local():
 
 
 def get_snapshot() -> dict:
-    global _remote_ever_connected, _using_fallback
+    global _remote_ever_connected, _using_fallback, _service_wanted, _pending_start_all
     if platform == "android":
         data = _remote_get("/status")
         if data and "runners" in data:
             _remote_ever_connected = True
             if _using_fallback:
-                _sync_local_running_to_service(data)
-                _using_fallback = False
-                refreshed = _remote_get("/status")
-                if refreshed and "runners" in refreshed:
-                    data = refreshed
+                if _sync_local_running_to_service(data):
+                    _using_fallback = False
+                    refreshed = _remote_get("/status")
+                    if refreshed and "runners" in refreshed:
+                        data = refreshed
+                else:
+                    return build_local_snapshot()
             cfg.load_if_changed()
             return data
 
@@ -409,8 +427,14 @@ def get_snapshot() -> dict:
             return build_local_snapshot()
 
         cfg.load_if_changed()
-        if not _service_wanted and not cfg.get_monitoring_active():
+        monitoring_active = cfg.get_monitoring_active()
+        if not _service_wanted and not monitoring_active:
             return _synthetic_snapshot("")
+
+        if monitoring_active and not _service_wanted:
+            _service_wanted = True
+            if not _pending_accounts:
+                _pending_start_all = True
 
         accounts = cfg.get_accounts()
         if not accounts:

@@ -299,6 +299,7 @@ class _KeepAliveDiscordHTTP:
         self._timeout = timeout
         self._lock = threading.Lock()
         self._conn: Optional[http.client.HTTPSConnection] = None
+        self._last_used_ts: float = 0.0
 
     def _ensure_conn(self) -> http.client.HTTPSConnection:
         if self._conn is None:
@@ -316,12 +317,15 @@ class _KeepAliveDiscordHTTP:
             self._conn = None
 
     def warm(self):
-        """Pre-establish TLS connection so the first ticket claim skips handshake latency."""
+        """Pre-establish or refresh TLS connection so ticket claims skip handshake latency."""
         with self._lock:
             try:
+                if self._conn is not None and self._last_used_ts > 0 and (time.monotonic() - self._last_used_ts) > 45.0:
+                    self._reset()
                 conn = self._ensure_conn()
                 if conn.sock is None:
                     conn.connect()
+                self._last_used_ts = time.monotonic()
             except Exception:
                 self._reset()
 
@@ -356,6 +360,7 @@ class _KeepAliveDiscordHTTP:
                     resp = conn.getresponse()
                     status = resp.status
                     raw = resp.read()
+                    self._last_used_ts = time.monotonic()
                     if status == 204 or not raw:
                         return status, None
                     text = raw.decode("utf-8", errors="replace")
@@ -400,7 +405,17 @@ class DiscordLiteClient:
         return decorator
 
     async def _emit(self, event_name: str, *args):
-        for fn in self._handlers.get(event_name, []):
+        handlers = self._handlers.get(event_name, [])
+        if event_name in ("channel_create", "message", "message_update"):
+            for fn in handlers:
+                async def _run(handler=fn):
+                    try:
+                        await handler(*args)
+                    except Exception as e:
+                        log.warning(f"Handler error in {event_name}: {e}")
+                asyncio.create_task(_run())
+            return
+        for fn in handlers:
             try:
                 await fn(*args)
             except Exception as e:
@@ -596,6 +611,8 @@ class DiscordLiteClient:
                 await ws.send_json({"op": 1, "d": self._seq})
             except Exception:
                 break
+            if (time.monotonic() - self._http._last_used_ts) > 45.0:
+                asyncio.create_task(asyncio.to_thread(self._http.warm))
             await asyncio.sleep(interval)
 
     async def _send_identify(self, ws: _StdlibWebSocket):

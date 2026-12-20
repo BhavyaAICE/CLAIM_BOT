@@ -139,8 +139,8 @@ if __name__ == "__main__":
             pass
         sys.exit(0)
 
-    start_foreground()
     service_bridge.set_service_lifecycle(cancel_stop_foreground_service, stop_foreground_service)
+    start_foreground()
     service_bridge.start_server()
     try:
         if arg.startswith("start:"):
