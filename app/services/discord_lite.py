@@ -19,6 +19,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from typing import Any, Callable, Coroutine, Optional
 
 import certifi
@@ -37,54 +38,62 @@ _USER_AGENT = (
     "Chrome/136.0.0.0 Safari/537.36"
 )
 _BROWSER_VERSION = "136.0.0.0"
-_FALLBACK_BUILD_NUMBER = 415230
+_FALLBACK_BUILD_NUMBER = 698700
 _client_props_lock = threading.Lock()
 _cached_build_number: Optional[int] = None
+_cached_seed_cookies: dict[str, str] = {}
 
 
-def _get_build_number_sync(ssl_ctx: ssl.SSLContext) -> int:
-    """Fetch Discord Web's live buildNumber once per process so client props aren't stale."""
+def _bootstrap_client_context(ssl_ctx: ssl.SSLContext) -> tuple[int, dict[str, str]]:
+    """Fetch Discord Web's live BUILD_NUMBER and seed __dcfduid/__sdcfduid cookies once per process."""
     global _cached_build_number
-    if _cached_build_number is not None:
-        return _cached_build_number
+    if _cached_build_number is not None and _cached_seed_cookies:
+        return _cached_build_number, dict(_cached_seed_cookies)
     with _client_props_lock:
-        if _cached_build_number is not None:
-            return _cached_build_number
-        try:
-            req = urllib.request.Request(
-                "https://discord.com/login",
-                headers={"User-Agent": _USER_AGENT, "Accept": "text/html"},
-            )
-            with urllib.request.urlopen(req, timeout=2.5, context=ssl_ctx) as resp:
-                html = resp.read(256 * 1024).decode("utf-8", errors="replace")
-            import re as _re
-            scripts = _re.findall(r'src="(/assets/[^"]+\.js)"', html)
-            for asset in reversed(scripts[-6:]):
-                try:
-                    areq = urllib.request.Request(
-                        f"https://discord.com{asset}",
-                        headers={"User-Agent": _USER_AGENT},
-                    )
-                    with urllib.request.urlopen(areq, timeout=2.5, context=ssl_ctx) as aresp:
-                        chunk = aresp.read(512 * 1024).decode("utf-8", errors="replace")
-                    m = _re.search(r'buildNumber["\']?\s*:\s*["\']?(\d{5,7})', chunk)
-                    if m:
-                        _cached_build_number = int(m.group(1))
-                        return _cached_build_number
-                except Exception:
-                    continue
-        except Exception:
-            pass
-        _cached_build_number = _FALLBACK_BUILD_NUMBER
-        return _cached_build_number
+        if _cached_build_number is not None and _cached_seed_cookies:
+            return _cached_build_number, dict(_cached_seed_cookies)
+        import re as _re
+        for page_url in ("https://discord.com/app", "https://discord.com/login"):
+            try:
+                req = urllib.request.Request(
+                    page_url,
+                    headers={
+                        "User-Agent": _USER_AGENT,
+                        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                        "Accept-Language": "en-US,en;q=0.9",
+                    },
+                )
+                with urllib.request.urlopen(req, timeout=3.5, context=ssl_ctx) as resp:
+                    for hdr_v in resp.headers.get_all("Set-Cookie") or []:
+                        if "=" in hdr_v:
+                            nv = hdr_v.split(";", 1)[0].strip()
+                            ck, cv = nv.split("=", 1)
+                            if ck and cv:
+                                _cached_seed_cookies[ck.strip()] = cv.strip()
+                    html = resp.read(300 * 1024).decode("utf-8", errors="replace")
+                m = _re.search(r'"BUILD_NUMBER"\s*:\s*"(\d{5,7})"', html)
+                if m:
+                    _cached_build_number = int(m.group(1))
+                    return _cached_build_number, dict(_cached_seed_cookies)
+            except Exception:
+                continue
+        if _cached_build_number is None:
+            _cached_build_number = _FALLBACK_BUILD_NUMBER
+        return _cached_build_number, dict(_cached_seed_cookies)
 
 
-def _build_client_props(build_number: int) -> dict[str, Any]:
-    return {
+def _build_client_props(
+    build_number: int,
+    launch_id: str = "",
+    launch_sig: str = "",
+    hb_session_id: str = "",
+) -> dict[str, Any]:
+    props: dict[str, Any] = {
         "os": "Windows",
         "browser": "Chrome",
         "device": "",
         "system_locale": "en-US",
+        "has_client_mods": False,
         "browser_user_agent": _USER_AGENT,
         "browser_version": _BROWSER_VERSION,
         "os_version": "10",
@@ -96,11 +105,21 @@ def _build_client_props(build_number: int) -> dict[str, Any]:
         "client_build_number": build_number,
         "client_event_source": None,
     }
+    if launch_id:
+        props["client_launch_id"] = launch_id
+    if launch_sig:
+        props["launch_signature"] = launch_sig
+    if hb_session_id:
+        props["client_heartbeat_session_id"] = hb_session_id
+    return props
 
 
-def _encode_super_props(build_number: int) -> str:
+def _encode_super_props(build_number: int, launch_id: str = "", launch_sig: str = "", hb_session_id: str = "") -> str:
     return base64.b64encode(
-        json.dumps(_build_client_props(build_number), separators=(",", ":")).encode("utf-8")
+        json.dumps(
+            _build_client_props(build_number, launch_id=launch_id, launch_sig=launch_sig, hb_session_id=hb_session_id),
+            separators=(",", ":"),
+        ).encode("utf-8")
     ).decode("ascii")
 
 
@@ -161,6 +180,7 @@ class _StdlibWebSocket:
         url: str,
         ssl_ctx: ssl.SSLContext,
         timeout: float = 15.0,
+        cookie_header: str = "",
     ) -> "_StdlibWebSocket":
         parsed = urllib.parse.urlsplit(url)
         use_tls = parsed.scheme == "wss"
@@ -189,6 +209,7 @@ class _StdlibWebSocket:
             hashlib.sha1((key + _WS_GUID).encode("ascii")).digest()
         ).decode("ascii")
 
+        cookie_line = f"Cookie: {cookie_header}\r\n" if cookie_header else ""
         req = (
             f"GET {target} HTTP/1.1\r\n"
             f"Host: {host_header}\r\n"
@@ -197,6 +218,8 @@ class _StdlibWebSocket:
             f"Sec-WebSocket-Key: {key}\r\n"
             f"Sec-WebSocket-Version: 13\r\n"
             f"Origin: https://discord.com\r\n"
+            f"Accept-Language: en-US,en;q=0.9\r\n"
+            f"{cookie_line}"
             f"User-Agent: {_USER_AGENT}\r\n"
             f"\r\n"
         ).encode("ascii")
@@ -451,7 +474,12 @@ class DiscordLiteClient:
         self._ssl_ctx = ssl.create_default_context(cafile=certifi.where())
         self._http = _KeepAliveDiscordHTTP(self._ssl_ctx, timeout=12.0)
         self._build_number: int = _FALLBACK_BUILD_NUMBER
-        self._super_props_b64: str = _SUPER_PROPS
+        self._launch_id: str = str(uuid.uuid4())
+        self._launch_sig: str = str(uuid.uuid4())
+        self._hb_session_id: str = str(uuid.uuid4())
+        self._super_props_b64: str = _encode_super_props(
+            self._build_number, self._launch_id, self._launch_sig, self._hb_session_id
+        )
 
         self._handlers: dict[str, list[Callable[..., Coroutine[Any, Any, None]]]] = {}
 
@@ -618,8 +646,15 @@ class DiscordLiteClient:
 
     async def start(self):
         self._closed = False
-        self._build_number = await asyncio.to_thread(_get_build_number_sync, self._ssl_ctx)
-        self._super_props_b64 = _encode_super_props(self._build_number)
+        self._build_number, seed_cookies = await asyncio.to_thread(_bootstrap_client_context, self._ssl_ctx)
+        if seed_cookies:
+            with self._http._lock:
+                for k, v in seed_cookies.items():
+                    self._http._cookies.setdefault(k, v)
+        self._super_props_b64 = _encode_super_props(
+            self._build_number, self._launch_id, self._launch_sig, self._hb_session_id
+        )
+        cookie_header = "; ".join(f"{k}={v}" for k, v in seed_cookies.items()) if seed_cookies else ""
         backoff = 2.0
         while not self._closed:
             can_resume = bool(self.session_id and self._seq is not None and str(self.resume_gateway_url).startswith("wss://"))
@@ -629,7 +664,7 @@ class DiscordLiteClient:
                 url = f"{url}{sep}v=9&encoding=json"
             ws: Optional[_StdlibWebSocket] = None
             try:
-                ws = await _StdlibWebSocket.connect(url, ssl_ctx=self._ssl_ctx, timeout=15.0)
+                ws = await _StdlibWebSocket.connect(url, ssl_ctx=self._ssl_ctx, timeout=15.0, cookie_header=cookie_header)
                 self._ws = ws
                 backoff = 2.0
                 await self._emit("connect")
@@ -694,7 +729,12 @@ class DiscordLiteClient:
             "d": {
                 "token": self.token,
                 "capabilities": 30717,
-                "properties": _build_client_props(self._build_number),
+                "properties": _build_client_props(
+                    self._build_number,
+                    launch_id=self._launch_id,
+                    launch_sig=self._launch_sig,
+                    hb_session_id=self._hb_session_id,
+                ),
                 "presence": {
                     "status": "unknown",
                     "since": 0,
