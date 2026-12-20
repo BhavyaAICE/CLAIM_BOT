@@ -50,7 +50,8 @@ jobs:
           assert m, "Expected line not found in buildozer/targets/android.py"
           indent = m.group(1)
           repl = (
-              f"{indent}available_v_build_tools = [v for v in available_v_build_tools if all(part.isdigit() for part in str(v).split('.'))] or ['34.0.0']\n"
+              f"{indent}from packaging.version import Version as _PkgVer\n"
+              f"{indent}available_v_build_tools = [v for v in available_v_build_tools if all(part.isdigit() for part in str(v).split('.'))] or [_PkgVer('34.0.0')]\n"
               f"{m.group(0)}"
           )
           p.write_text(src[:m.start()] + repl + src[m.end():])
