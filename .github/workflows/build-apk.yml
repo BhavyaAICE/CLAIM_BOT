@@ -42,16 +42,18 @@ jobs:
         run: |
           pip install buildozer cython==0.29.36
           python - << 'EOF'
-          import pathlib, buildozer.targets.android as ba
+          import pathlib, re, buildozer.targets.android as ba
           p = pathlib.Path(ba.__file__)
           src = p.read_text()
-          old = "latest_v_build_tools = sorted(available_v_build_tools)[-1]"
-          new = (
-              "available_v_build_tools = [v for v in available_v_build_tools if all(part.isdigit() for part in str(v).split('.'))] or ['34.0.0']\n"
-              "            latest_v_build_tools = sorted(available_v_build_tools)[-1]"
+          pat = re.compile(r"^([ \t]*)latest_v_build_tools\s*=\s*sorted\(available_v_build_tools\)\[-1\]", re.MULTILINE)
+          m = pat.search(src)
+          assert m, "Expected line not found in buildozer/targets/android.py"
+          indent = m.group(1)
+          repl = (
+              f"{indent}available_v_build_tools = [v for v in available_v_build_tools if all(part.isdigit() for part in str(v).split('.'))] or ['34.0.0']\n"
+              f"{m.group(0)}"
           )
-          assert old in src, "Expected line not found in buildozer/targets/android.py"
-          p.write_text(src.replace(old, new, 1))
+          p.write_text(src[:m.start()] + repl + src[m.end():])
           print("Patched", p)
           EOF
 
