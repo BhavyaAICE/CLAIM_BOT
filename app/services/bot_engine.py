@@ -440,16 +440,10 @@ class AccountRunner:
         opener_id: Optional[str],
         server_cfg: dict,
         mode_tag: str = "",
+        opener_hint: str = "",
     ):
         guild_name = (self._client.guilds.get(guild_id_str) or {}).get("name", guild_id_str)
-        opener_label = opener_id or "Unknown"
-        if opener_id and self._client:
-            try:
-                info = await self._client.get_user_info(opener_id)
-                if info and info.get("username"):
-                    opener_label = info["username"]
-            except Exception:
-                pass
+        opener_label = opener_hint or opener_id or "Unknown"
 
         acct_label = self.username or self.display_name()
         suffix = f" [{mode_tag}]" if mode_tag else ""
@@ -551,7 +545,7 @@ class AccountRunner:
             # Fast path: Command mode without amount filter checks recent messages quickly then sends once
             if claim_mode == "command" and instant_command and not has_range:
                 try:
-                    recent = await self._client.get_channel_messages(channel_id, limit=5)
+                    recent = await self._client.get_channel_messages(channel_id, limit=5, guild_id=guild_id_str)
                 except PermissionError:
                     log.warning(f"[{self.display_name()}] No permission to read #{channel_name}")
                     return False
@@ -568,10 +562,10 @@ class AccountRunner:
                 self._claimed_channel_ids.add(channel_id)
                 with _global_claim_lock:
                     _global_claimed_channels.add(channel_id)
-                status, _ = await self._client.send_channel_message(channel_id, claim_cmd)
+                status, _ = await self._client.send_channel_message(channel_id, claim_cmd, guild_id=guild_id_str)
                 if status == 403:
                     await asyncio.sleep(0.05)
-                    status, _ = await self._client.send_channel_message(channel_id, claim_cmd)
+                    status, _ = await self._client.send_channel_message(channel_id, claim_cmd, guild_id=guild_id_str)
                 if status not in (200, 201):
                     self._claimed_channel_ids.discard(channel_id)
                     with _global_claim_lock:
@@ -589,7 +583,7 @@ class AccountRunner:
                 messages = [target_message]
             else:
                 try:
-                    messages = await self._client.get_channel_messages(channel_id, limit=15)
+                    messages = await self._client.get_channel_messages(channel_id, limit=15, guild_id=guild_id_str)
                 except PermissionError:
                     log.warning(f"[{self.display_name()}] No permission to read #{channel_name}")
                     return False
@@ -608,7 +602,7 @@ class AccountRunner:
                 amount = _extract_ticket_amount(messages)
                 if amount is None and target_message is not None:
                     try:
-                        history = await self._client.get_channel_messages(channel_id, limit=10)
+                        history = await self._client.get_channel_messages(channel_id, limit=10, guild_id=guild_id_str)
                         if _is_ticket_already_claimed(history, claim_cmd):
                             self._claimed_channel_ids.add(channel_id)
                             with _global_claim_lock:
@@ -638,7 +632,7 @@ class AccountRunner:
                 self._claimed_channel_ids.add(channel_id)
                 with _global_claim_lock:
                     _global_claimed_channels.add(channel_id)
-                status, _ = await self._client.send_channel_message(channel_id, claim_cmd)
+                status, _ = await self._client.send_channel_message(channel_id, claim_cmd, guild_id=guild_id_str)
                 if status not in (200, 201):
                     self._claimed_channel_ids.discard(channel_id)
                     with _global_claim_lock:
@@ -815,6 +809,15 @@ class AccountRunner:
             state.notify("stopped", {"account_id": self.account_id})
 
     def start(self):
+        prev_thread = None
+        with self._op_lock:
+            if self.is_running:
+                return
+            if self._thread is not None and self._thread.is_alive():
+                prev_thread = self._thread
+        if prev_thread is not None:
+            prev_thread.join(timeout=1.5)
+
         with self._op_lock:
             if self.is_running:
                 return

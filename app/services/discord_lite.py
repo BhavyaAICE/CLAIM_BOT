@@ -34,30 +34,77 @@ _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 _USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/131.0.0.0 Safari/537.36"
+    "Chrome/136.0.0.0 Safari/537.36"
 )
+_BROWSER_VERSION = "136.0.0.0"
+_FALLBACK_BUILD_NUMBER = 415230
+_client_props_lock = threading.Lock()
+_cached_build_number: Optional[int] = None
 
-_SUPER_PROPS = base64.b64encode(
-    json.dumps(
-        {
-            "os": "Windows",
-            "browser": "Chrome",
-            "device": "",
-            "system_locale": "en-US",
-            "browser_user_agent": _USER_AGENT,
-            "browser_version": "131.0.0.0",
-            "os_version": "10",
-            "referrer": "",
-            "referring_domain": "",
-            "referrer_current": "",
-            "referring_domain_current": "",
-            "release_channel": "stable",
-            "client_build_number": 345678,
-            "client_event_source": None,
-        },
-        separators=(",", ":"),
-    ).encode("utf-8")
-).decode("ascii")
+
+def _get_build_number_sync(ssl_ctx: ssl.SSLContext) -> int:
+    """Fetch Discord Web's live buildNumber once per process so client props aren't stale."""
+    global _cached_build_number
+    if _cached_build_number is not None:
+        return _cached_build_number
+    with _client_props_lock:
+        if _cached_build_number is not None:
+            return _cached_build_number
+        try:
+            req = urllib.request.Request(
+                "https://discord.com/login",
+                headers={"User-Agent": _USER_AGENT, "Accept": "text/html"},
+            )
+            with urllib.request.urlopen(req, timeout=2.5, context=ssl_ctx) as resp:
+                html = resp.read(256 * 1024).decode("utf-8", errors="replace")
+            import re as _re
+            scripts = _re.findall(r'src="(/assets/[^"]+\.js)"', html)
+            for asset in reversed(scripts[-6:]):
+                try:
+                    areq = urllib.request.Request(
+                        f"https://discord.com{asset}",
+                        headers={"User-Agent": _USER_AGENT},
+                    )
+                    with urllib.request.urlopen(areq, timeout=2.5, context=ssl_ctx) as aresp:
+                        chunk = aresp.read(512 * 1024).decode("utf-8", errors="replace")
+                    m = _re.search(r'buildNumber["\']?\s*:\s*["\']?(\d{5,7})', chunk)
+                    if m:
+                        _cached_build_number = int(m.group(1))
+                        return _cached_build_number
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        _cached_build_number = _FALLBACK_BUILD_NUMBER
+        return _cached_build_number
+
+
+def _build_client_props(build_number: int) -> dict[str, Any]:
+    return {
+        "os": "Windows",
+        "browser": "Chrome",
+        "device": "",
+        "system_locale": "en-US",
+        "browser_user_agent": _USER_AGENT,
+        "browser_version": _BROWSER_VERSION,
+        "os_version": "10",
+        "referrer": "",
+        "referring_domain": "",
+        "referrer_current": "",
+        "referring_domain_current": "",
+        "release_channel": "stable",
+        "client_build_number": build_number,
+        "client_event_source": None,
+    }
+
+
+def _encode_super_props(build_number: int) -> str:
+    return base64.b64encode(
+        json.dumps(_build_client_props(build_number), separators=(",", ":")).encode("utf-8")
+    ).decode("ascii")
+
+
+_SUPER_PROPS = _encode_super_props(_FALLBACK_BUILD_NUMBER)
 
 
 def generate_nonce() -> str:
@@ -300,6 +347,7 @@ class _KeepAliveDiscordHTTP:
         self._lock = threading.Lock()
         self._conn: Optional[http.client.HTTPSConnection] = None
         self._last_used_ts: float = 0.0
+        self._cookies: dict[str, str] = {}
 
     def _ensure_conn(self) -> http.client.HTTPSConnection:
         if self._conn is None:
@@ -352,6 +400,8 @@ class _KeepAliveDiscordHTTP:
             req_headers.pop("Content-Type", None)
 
         with self._lock:
+            if self._cookies and "Cookie" not in req_headers:
+                req_headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in self._cookies.items())
             last_err = None
             for _ in range(2):
                 conn = self._ensure_conn()
@@ -359,6 +409,12 @@ class _KeepAliveDiscordHTTP:
                     conn.request(method, req_path, body=data_bytes, headers=req_headers)
                     resp = conn.getresponse()
                     status = resp.status
+                    for hdr_k, hdr_v in resp.getheaders():
+                        if hdr_k.lower() == "set-cookie" and "=" in hdr_v:
+                            nv = hdr_v.split(";", 1)[0].strip()
+                            ck, cv = nv.split("=", 1)
+                            if ck and cv:
+                                self._cookies[ck.strip()] = cv.strip()
                     raw = resp.read()
                     self._last_used_ts = time.monotonic()
                     if status == 204 or not raw:
@@ -394,6 +450,8 @@ class DiscordLiteClient:
         self._hb_task: Optional[asyncio.Task] = None
         self._ssl_ctx = ssl.create_default_context(cafile=certifi.where())
         self._http = _KeepAliveDiscordHTTP(self._ssl_ctx, timeout=12.0)
+        self._build_number: int = _FALLBACK_BUILD_NUMBER
+        self._super_props_b64: str = _SUPER_PROPS
 
         self._handlers: dict[str, list[Callable[..., Coroutine[Any, Any, None]]]] = {}
 
@@ -421,18 +479,26 @@ class DiscordLiteClient:
             except Exception as e:
                 log.warning(f"Handler error in {event_name}: {e}")
 
-    def _headers(self) -> dict[str, str]:
+    def _headers(self, referer: str = "") -> dict[str, str]:
         return {
             "Authorization": self.token,
             "Content-Type": "application/json",
+            "Accept": "*/*",
+            "Accept-Language": "en-US,en;q=0.9",
+            "Origin": "https://discord.com",
+            "Referer": referer or "https://discord.com/channels/@me",
+            "Sec-Fetch-Dest": "empty",
+            "Sec-Fetch-Mode": "cors",
+            "Sec-Fetch-Site": "same-origin",
             "User-Agent": _USER_AGENT,
-            "X-Super-Properties": _SUPER_PROPS,
+            "X-Super-Properties": self._super_props_b64,
             "X-Discord-Locale": "en-US",
+            "X-Discord-Timezone": "UTC",
         }
 
     # ── REST API ─────────────────────────────────────────────────────────
 
-    async def _request(self, method: str, path: str, json_body: Any = None) -> tuple[int, Any]:
+    async def _request(self, method: str, path: str, json_body: Any = None, referer: str = "") -> tuple[int, Any]:
         if self._closed:
             return 0, None
         for attempt in range(3):
@@ -441,7 +507,7 @@ class DiscordLiteClient:
                     self._http.request_json,
                     method,
                     path,
-                    self._headers(),
+                    self._headers(referer=referer),
                     json_body,
                 )
                 if status == 401:
@@ -465,8 +531,9 @@ class DiscordLiteClient:
                 await asyncio.sleep(0.3 * (attempt + 1))
         return 429, None
 
-    async def get_channel_messages(self, channel_id: str, limit: int = 15) -> list[dict]:
-        status, data = await self._request("GET", f"/channels/{channel_id}/messages?limit={limit}")
+    async def get_channel_messages(self, channel_id: str, limit: int = 15, guild_id: str = "") -> list[dict]:
+        ref = f"https://discord.com/channels/{guild_id}/{channel_id}" if guild_id else f"https://discord.com/channels/@me/{channel_id}"
+        status, data = await self._request("GET", f"/channels/{channel_id}/messages?limit={limit}", referer=ref)
         if status == 200 and isinstance(data, list):
             return data
         if status == 403:
@@ -515,11 +582,13 @@ class DiscordLiteClient:
                 "custom_id": custom_id,
             },
         }
-        status, body = await self._request("POST", "/interactions", json_body=payload)
+        ref = f"https://discord.com/channels/{guild_id}/{message['channel_id']}"
+        status, body = await self._request("POST", "/interactions", json_body=payload, referer=ref)
         if status not in (200, 204):
             raise RuntimeError(f"Interaction HTTP {status}")
 
-    async def send_channel_message(self, channel_id: str, content: str) -> tuple[int, Any]:
+    async def send_channel_message(self, channel_id: str, content: str, guild_id: str = "") -> tuple[int, Any]:
+        ref = f"https://discord.com/channels/{guild_id}/{channel_id}" if guild_id else f"https://discord.com/channels/@me/{channel_id}"
         status, body = await self._request(
             "POST",
             f"/channels/{channel_id}/messages",
@@ -528,6 +597,7 @@ class DiscordLiteClient:
                 "nonce": generate_nonce(),
                 "tts": False,
             },
+            referer=ref,
         )
         if status not in (200, 201):
             log.warning(f"send_channel_message HTTP {status}: {body}")
@@ -548,9 +618,12 @@ class DiscordLiteClient:
 
     async def start(self):
         self._closed = False
-        backoff = 1.0
+        self._build_number = await asyncio.to_thread(_get_build_number_sync, self._ssl_ctx)
+        self._super_props_b64 = _encode_super_props(self._build_number)
+        backoff = 2.0
         while not self._closed:
-            url = self.resume_gateway_url if str(self.resume_gateway_url).startswith("wss://") else GATEWAY_URL
+            can_resume = bool(self.session_id and self._seq is not None and str(self.resume_gateway_url).startswith("wss://"))
+            url = self.resume_gateway_url if can_resume else GATEWAY_URL
             if "encoding=" not in url:
                 sep = "&" if "?" in url else "?"
                 url = f"{url}{sep}v=9&encoding=json"
@@ -558,7 +631,7 @@ class DiscordLiteClient:
             try:
                 ws = await _StdlibWebSocket.connect(url, ssl_ctx=self._ssl_ctx, timeout=15.0)
                 self._ws = ws
-                backoff = 1.0
+                backoff = 2.0
                 await self._emit("connect")
                 await self._ws_loop(ws)
             except LoginError:
@@ -580,8 +653,8 @@ class DiscordLiteClient:
             if self._closed:
                 break
             await self._emit("disconnect")
-            await asyncio.sleep(backoff)
-            backoff = min(backoff * 2.0, 20.0)
+            await asyncio.sleep(backoff + random.uniform(0.2, 1.0))
+            backoff = min(backoff * 2.0, 30.0)
 
     async def close(self):
         self._closed = True
@@ -621,19 +694,9 @@ class DiscordLiteClient:
             "d": {
                 "token": self.token,
                 "capabilities": 30717,
-                "properties": {
-                    "os": "Windows",
-                    "browser": "Chrome",
-                    "device": "",
-                    "system_locale": "en-US",
-                    "browser_user_agent": _USER_AGENT,
-                    "browser_version": "131.0.0.0",
-                    "os_version": "10",
-                    "release_channel": "stable",
-                    "client_build_number": 345678,
-                },
+                "properties": _build_client_props(self._build_number),
                 "presence": {
-                    "status": "online",
+                    "status": "unknown",
                     "since": 0,
                     "activities": [],
                     "afk": False,
@@ -695,11 +758,15 @@ class DiscordLiteClient:
 
         elif op == 9:  # Invalid Session
             resumable = bool(d)
-            if not resumable:
+            if resumable and self.session_id and self._seq is not None:
+                await asyncio.sleep(random.uniform(0.5, 1.5))
+                await self._send_resume(ws)
+            else:
                 self.session_id = ""
                 self._seq = None
-                await asyncio.sleep(random.uniform(1.5, 3.0))
-            await self._send_identify(ws)
+                self.resume_gateway_url = ""
+                await asyncio.sleep(random.uniform(2.0, 4.5))
+                await self._send_identify(ws)
 
         elif op == 0 and t:
             await self._handle_dispatch(t, d or {})
