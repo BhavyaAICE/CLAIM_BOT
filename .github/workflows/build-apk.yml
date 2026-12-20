@@ -36,10 +36,24 @@ jobs:
           path: |
             .buildozer
             ~/.buildozer
-          key: ${{ runner.os }}-buildozer-v4-${{ hashFiles('buildozer.spec') }}
+          key: ${{ runner.os }}-buildozer-v5-${{ hashFiles('buildozer.spec') }}
 
       - name: Install Buildozer & Cython
-        run: pip install buildozer cython==0.29.36
+        run: |
+          pip install buildozer cython==0.29.36
+          python - << 'EOF'
+          import pathlib, buildozer.targets.android as ba
+          p = pathlib.Path(ba.__file__)
+          src = p.read_text()
+          old = "latest_v_build_tools = sorted(available_v_build_tools)[-1]"
+          new = (
+              "available_v_build_tools = [v for v in available_v_build_tools if all(part.isdigit() for part in str(v).split('.'))] or ['34.0.0']\n"
+              "            latest_v_build_tools = sorted(available_v_build_tools)[-1]"
+          )
+          assert old in src, "Expected line not found in buildozer/targets/android.py"
+          p.write_text(src.replace(old, new, 1))
+          print("Patched", p)
+          EOF
 
       - name: Pre-install Android SDK 33 & Build-Tools 34.0.0
         run: |
