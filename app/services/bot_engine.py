@@ -725,7 +725,15 @@ class AccountRunner:
             is_cmd = str(server_cfg.get("claim_mode", "button")).lower() == "command"
             has_range = float(server_cfg.get("min_amount", 0) or 0) > 0 or float(server_cfg.get("max_amount", 0) or 0) > 0
             if is_cmd and not has_range:
-                # Zero-delay instant command send
+                # Wait briefly so MESSAGE_CREATE handles the ticket embed with 0 extra GETs;
+                # only fall back to CHANNEL_CREATE command send if no bot message arrives.
+                await asyncio.sleep(0.6)
+                ch_id = str(channel.get("id", ""))
+                if not ch_id or ch_id in self._claimed_channel_ids or ch_id in self._in_flight_channels:
+                    return
+                with _global_claim_lock:
+                    if ch_id in _global_claimed_channels or ch_id in _global_in_flight_channels:
+                        return
                 await self._try_claim(channel, guild_id_str, instant_command=True)
                 return
             if not is_cmd:
@@ -741,6 +749,9 @@ class AccountRunner:
                 return
             if channel_id in self._claimed_channel_ids or channel_id in self._in_flight_channels:
                 return
+            with _global_claim_lock:
+                if channel_id in _global_claimed_channels or channel_id in _global_in_flight_channels:
+                    return
 
             server_cfg = cfg.get_server(self.account_id, guild_id_str)
             if not server_cfg or not server_cfg.get("enabled", False):
@@ -748,13 +759,13 @@ class AccountRunner:
 
             is_cmd = str(server_cfg.get("claim_mode", "button")).lower() == "command"
             if is_cmd:
-                # Command mode works even when buttons are disabled or absent
+                author = message.get("author") or {}
+                if author and not author.get("bot"):
+                    return
                 if is_update and not (message.get("embeds") or message.get("content")):
                     return
-                if not is_update:
-                    author = message.get("author") or {}
-                    if not author.get("bot"):
-                        return
+                if not is_update and not author.get("bot"):
+                    return
             else:
                 if not is_update:
                     author = message.get("author") or {}

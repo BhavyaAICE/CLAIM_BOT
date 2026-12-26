@@ -6,6 +6,7 @@ Buildozer compiles cleanly on any Python version for Android.
 
 import asyncio
 import base64
+import gzip
 import hashlib
 import http.client
 import json
@@ -19,7 +20,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-import uuid
+import zlib
 from typing import Any, Callable, Coroutine, Optional
 
 import certifi
@@ -28,7 +29,7 @@ log = logging.getLogger("discord-lite")
 log.setLevel(logging.WARNING)
 
 API_BASE = "https://discord.com/api/v9"
-GATEWAY_URL = "wss://gateway.discord.gg/?v=9&encoding=json"
+GATEWAY_URL = "wss://gateway.discord.gg/?v=9&encoding=json&compress=zlib-stream"
 DISCORD_EPOCH_MS = 1420070400000
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
@@ -82,18 +83,12 @@ def _bootstrap_client_context(ssl_ctx: ssl.SSLContext) -> tuple[int, dict[str, s
         return _cached_build_number, dict(_cached_seed_cookies)
 
 
-def _build_client_props(
-    build_number: int,
-    launch_id: str = "",
-    launch_sig: str = "",
-    hb_session_id: str = "",
-) -> dict[str, Any]:
-    props: dict[str, Any] = {
+def _build_client_props(build_number: int) -> dict[str, Any]:
+    return {
         "os": "Windows",
         "browser": "Chrome",
         "device": "",
         "system_locale": "en-US",
-        "has_client_mods": False,
         "browser_user_agent": _USER_AGENT,
         "browser_version": _BROWSER_VERSION,
         "os_version": "10",
@@ -105,21 +100,11 @@ def _build_client_props(
         "client_build_number": build_number,
         "client_event_source": None,
     }
-    if launch_id:
-        props["client_launch_id"] = launch_id
-    if launch_sig:
-        props["launch_signature"] = launch_sig
-    if hb_session_id:
-        props["client_heartbeat_session_id"] = hb_session_id
-    return props
 
 
-def _encode_super_props(build_number: int, launch_id: str = "", launch_sig: str = "", hb_session_id: str = "") -> str:
+def _encode_super_props(build_number: int) -> str:
     return base64.b64encode(
-        json.dumps(
-            _build_client_props(build_number, launch_id=launch_id, launch_sig=launch_sig, hb_session_id=hb_session_id),
-            separators=(",", ":"),
-        ).encode("utf-8")
+        json.dumps(_build_client_props(build_number), separators=(",", ":")).encode("utf-8")
     ).decode("ascii")
 
 
@@ -173,6 +158,8 @@ class _StdlibWebSocket:
         self._send_lock = asyncio.Lock()
         self.closed = False
         self.close_code: Optional[int] = None
+        self._zlib_buf = bytearray()
+        self._zlib_inflator = zlib.decompressobj()
 
     @classmethod
     async def connect(
@@ -357,6 +344,12 @@ class _StdlibWebSocket:
                 frag_chunks = []
                 if cur_op == 0x1:
                     return full.decode("utf-8", errors="replace")
+                if cur_op == 0x2:
+                    self._zlib_buf.extend(full)
+                    if len(full) >= 4 and full[-4:] == b"\x00\x00\xff\xff":
+                        data = self._zlib_inflator.decompress(bytes(self._zlib_buf))
+                        self._zlib_buf.clear()
+                        return data.decode("utf-8", errors="replace")
 
         return None
 
@@ -442,6 +435,11 @@ class _KeepAliveDiscordHTTP:
                     self._last_used_ts = time.monotonic()
                     if status == 204 or not raw:
                         return status, None
+                    c_enc = (resp.getheader("Content-Encoding") or "").lower()
+                    if "gzip" in c_enc:
+                        raw = gzip.decompress(raw)
+                    elif "deflate" in c_enc:
+                        raw = zlib.decompress(raw)
                     text = raw.decode("utf-8", errors="replace")
                     try:
                         return status, json.loads(text)
@@ -474,12 +472,7 @@ class DiscordLiteClient:
         self._ssl_ctx = ssl.create_default_context(cafile=certifi.where())
         self._http = _KeepAliveDiscordHTTP(self._ssl_ctx, timeout=12.0)
         self._build_number: int = _FALLBACK_BUILD_NUMBER
-        self._launch_id: str = str(uuid.uuid4())
-        self._launch_sig: str = str(uuid.uuid4())
-        self._hb_session_id: str = str(uuid.uuid4())
-        self._super_props_b64: str = _encode_super_props(
-            self._build_number, self._launch_id, self._launch_sig, self._hb_session_id
-        )
+        self._super_props_b64: str = _encode_super_props(self._build_number)
 
         self._handlers: dict[str, list[Callable[..., Coroutine[Any, Any, None]]]] = {}
 
@@ -512,9 +505,13 @@ class DiscordLiteClient:
             "Authorization": self.token,
             "Content-Type": "application/json",
             "Accept": "*/*",
+            "Accept-Encoding": "gzip, deflate",
             "Accept-Language": "en-US,en;q=0.9",
             "Origin": "https://discord.com",
             "Referer": referer or "https://discord.com/channels/@me",
+            "Sec-Ch-Ua": '"Chromium";v="136", "Google Chrome";v="136", "Not.A/Brand";v="99"',
+            "Sec-Ch-Ua-Mobile": "?0",
+            "Sec-Ch-Ua-Platform": '"Windows"',
             "Sec-Fetch-Dest": "empty",
             "Sec-Fetch-Mode": "cors",
             "Sec-Fetch-Site": "same-origin",
@@ -624,6 +621,7 @@ class DiscordLiteClient:
                 "content": content,
                 "nonce": generate_nonce(),
                 "tts": False,
+                "flags": 0,
             },
             referer=ref,
         )
@@ -651,9 +649,7 @@ class DiscordLiteClient:
             with self._http._lock:
                 for k, v in seed_cookies.items():
                     self._http._cookies.setdefault(k, v)
-        self._super_props_b64 = _encode_super_props(
-            self._build_number, self._launch_id, self._launch_sig, self._hb_session_id
-        )
+        self._super_props_b64 = _encode_super_props(self._build_number)
         cookie_header = "; ".join(f"{k}={v}" for k, v in seed_cookies.items()) if seed_cookies else ""
         backoff = 2.0
         while not self._closed:
@@ -661,7 +657,9 @@ class DiscordLiteClient:
             url = self.resume_gateway_url if can_resume else GATEWAY_URL
             if "encoding=" not in url:
                 sep = "&" if "?" in url else "?"
-                url = f"{url}{sep}v=9&encoding=json"
+                url = f"{url}{sep}v=9&encoding=json&compress=zlib-stream"
+            elif "compress=" not in url:
+                url = f"{url}&compress=zlib-stream"
             ws: Optional[_StdlibWebSocket] = None
             try:
                 ws = await _StdlibWebSocket.connect(url, ssl_ctx=self._ssl_ctx, timeout=15.0, cookie_header=cookie_header)
@@ -719,8 +717,6 @@ class DiscordLiteClient:
                 await ws.send_json({"op": 1, "d": self._seq})
             except Exception:
                 break
-            if (time.monotonic() - self._http._last_used_ts) > 45.0:
-                asyncio.create_task(asyncio.to_thread(self._http.warm))
             await asyncio.sleep(interval)
 
     async def _send_identify(self, ws: _StdlibWebSocket):
@@ -729,12 +725,7 @@ class DiscordLiteClient:
             "d": {
                 "token": self.token,
                 "capabilities": 30717,
-                "properties": _build_client_props(
-                    self._build_number,
-                    launch_id=self._launch_id,
-                    launch_sig=self._launch_sig,
-                    hb_session_id=self._hb_session_id,
-                ),
+                "properties": _build_client_props(self._build_number),
                 "presence": {
                     "status": "unknown",
                     "since": 0,
@@ -770,6 +761,8 @@ class DiscordLiteClient:
                 continue
             await self._handle_packet(ws, packet)
 
+        if ws.close_code is not None:
+            log.warning(f"Gateway WebSocket closed with code={ws.close_code}")
         if ws.close_code == 4004:
             raise LoginError("Authentication failed (Invalid token)")
 
